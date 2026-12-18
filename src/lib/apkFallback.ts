@@ -190,7 +190,7 @@ export async function resolveTrackStreamOnServer(
       params.set('fallbackUrl', fallbackUrl);
     }
     const resp = await fetch(apiUrl(`/api/catalog/resolve-stream?${params.toString()}`), {
-      signal: AbortSignal.timeout(5500),
+      signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) return { hasFull: false, hasFallback: false, streamMode: 'none' };
     const data = (await resp.json()) as {
