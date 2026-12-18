@@ -3631,17 +3631,13 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
   }
 }
 
-// Resolve full-length playable track IDs via YouTube Music / YouTube search
-app.get('/api/catalog/full-track', async (req, res) => {
-  const rawTitle = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
-  const rawArtist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
-  const durationSecRaw = Number(req.query['durationSec'] || 0);
+async function searchFullTrackIdsServer(
+  rawTitle: string,
+  rawArtist: string,
+  durationSecRaw = 0,
+): Promise<{ videoIds: string[]; durationSec?: number }> {
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : 0;
-
-  if (!rawTitle) {
-    res.status(400).json({ error: 'Título requerido' });
-    return;
-  }
+  if (!rawTitle.trim()) return { videoIds: [] };
 
   const primaryArtist =
     rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
@@ -3652,8 +3648,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
 
   const cached = fullTrackCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
-    res.json(cached.data);
-    return;
+    return cached.data;
   }
 
   const normWantRaw = normalizeClassificationText(rawTitle);
@@ -3901,10 +3896,25 @@ app.get('/api/catalog/full-track', async (req, res) => {
       durationSec: finalList[0]?.durationSec,
     };
     fullTrackCache.set(cacheKey, { ts: Date.now(), data: payload });
-    res.json(payload);
+    return payload;
   } catch {
-    res.json({ videoIds: [] });
+    return { videoIds: [] };
   }
+}
+
+// Resolve full-length playable track IDs via YouTube Music / YouTube search
+app.get('/api/catalog/full-track', async (req, res) => {
+  const rawTitle = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const rawArtist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const durationSecRaw = Number(req.query['durationSec'] || 0);
+
+  if (!rawTitle) {
+    res.status(400).json({ error: 'Título requerido' });
+    return;
+  }
+
+  const payload = await searchFullTrackIdsServer(rawTitle, rawArtist, durationSecRaw);
+  res.json(payload);
 });
 
 interface ResolvedServerAudioStream {
@@ -4531,6 +4541,82 @@ const handleResolveOrPrefetchStream: express.RequestHandler = async (req, res) =
 app.get('/api/catalog/prefetch-stream', handleResolveOrPrefetchStream);
 app.get('/api/catalog/resolve-stream', handleResolveOrPrefetchStream);
 
+function buildServerSynthWavBuffer(title: string, artist: string): Buffer {
+  const { bpm, keyIndex } = deterministicAudioSeed(`${title}:${artist}`);
+  const roots = [130.81, 146.83, 164.81, 174.61, 196.0, 220.0, 246.94];
+  const ratios = [1, 1.122, 1.26, 1.498, 1.682, 2, 2.245, 2.52];
+  const chords = [
+    [0, 2, 4],
+    [3, 5, 7],
+    [4, 6, 8],
+    [5, 7, 9],
+  ];
+  const rootFreq = roots[keyIndex % roots.length];
+  const sampleRate = 22050;
+  const eighthSec = 60 / bpm / 2;
+  const totalSteps = 32; // 4 chords * 8 eighth-notes (~12-16s seamless loop)
+  const totalSec = totalSteps * eighthSec;
+  const numSamples = Math.max(sampleRate * 4, Math.round(totalSec * sampleRate));
+  const pcm = new Float32Array(numSamples);
+
+  const addTone = (freq: number, startSec: number, durSec: number, gain: number, tri: boolean) => {
+    const startIdx = Math.floor(startSec * sampleRate);
+    const len = Math.floor(durSec * sampleRate);
+    for (let i = 0; i < len; i += 1) {
+      const idx = (startIdx + i) % numSamples;
+      const t = i / sampleRate;
+      const env = i < sampleRate * 0.02 ? i / (sampleRate * 0.02) : Math.exp((-4.5 * i) / len);
+      const phase = (t * freq) % 1;
+      const wave = tri ? 1 - 4 * Math.abs(Math.round(phase - 0.25) - (phase - 0.25)) : Math.sin(2 * Math.PI * phase);
+      pcm[idx] += wave * gain * env;
+    }
+  };
+
+  for (let step = 0; step < totalSteps; step += 1) {
+    const stepTime = step * eighthSec;
+    const barStep = step % 8;
+    const chordIdx = Math.floor(step / 8) % chords.length;
+    const chord = chords[chordIdx];
+    if (barStep === 0) {
+      for (const deg of chord) {
+        const r = ratios[deg % ratios.length];
+        const oct = deg >= ratios.length ? 2 : 1;
+        addTone(rootFreq * r * oct, stepTime, 1.4, 0.09, true);
+      }
+    }
+    if (barStep === 0 || barStep === 3 || barStep === 4) {
+      const r = ratios[chord[0] % ratios.length];
+      addTone((rootFreq * r) / 2, stepTime, 0.35, 0.18, false);
+    }
+    if (barStep % 2 === 0 || barStep === 5) {
+      const deg = chord[(step + chordIdx) % chord.length];
+      const r = ratios[deg % ratios.length];
+      addTone(rootFreq * r * (barStep === 6 ? 4 : 2), stepTime, 0.35, 0.075, false);
+    }
+  }
+
+  const headerSize = 44;
+  const buf = Buffer.alloc(headerSize + numSamples * 2);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + numSamples * 2, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(numSamples * 2, 40);
+  for (let i = 0; i < numSamples; i += 1) {
+    const clamped = Math.max(-0.95, Math.min(0.95, pcm[i]));
+    buf.writeInt16LE(Math.round(clamped * 32767), headerSize + i * 2);
+  }
+  return buf;
+}
+
 app.all('/api/catalog/track-stream', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.status(405).end();
@@ -4547,7 +4633,7 @@ app.all('/api/catalog/track-stream', async (req, res) => {
   const explicitFallbackUrl =
     typeof req.query['fallbackUrl'] === 'string' ? req.query['fallbackUrl'].trim().slice(0, 800) : '';
 
-  const videoIds = [singleId, ...idsRaw.split(',')]
+  let videoIds = [singleId, ...idsRaw.split(',')]
     .map((s) => s.trim())
     .filter((id, idx, arr) => /^[a-zA-Z0-9_-]{11}$/.test(id) && arr.indexOf(id) === idx)
     .slice(0, 3);
@@ -4556,6 +4642,15 @@ app.all('/api/catalog/track-stream', async (req, res) => {
   req.on('close', () => controller.abort());
 
   try {
+    if (videoIds.length === 0 && mode !== 'fallback' && title) {
+      const searched = await searchFullTrackIdsServer(title, artist, durationSec || 0).catch(() => ({
+        videoIds: [] as string[],
+      }));
+      if (searched.videoIds.length > 0) {
+        videoIds = searched.videoIds;
+      }
+    }
+
     let resolved: ResolvedServerAudioStream | null = null;
     if (mode === 'full') {
       resolved = await resolveServerFullTrackStream(videoIds, title, artist, durationSec);
@@ -4570,6 +4665,11 @@ app.all('/api/catalog/track-stream', async (req, res) => {
     }
 
     if (!resolved?.url) {
+      if (mode === 'auto' && title) {
+        const synthBuf = buildServerSynthWavBuffer(title, artist);
+        sendBufferedAudioWithRange(req, res, synthBuf, 'audio/wav');
+        return;
+      }
       res.status(404).json({ error: 'Stream directo no disponible' });
       return;
     }
@@ -4584,6 +4684,10 @@ app.all('/api/catalog/track-stream', async (req, res) => {
         const fb = await resolveServerFallbackAudio(title, artist, explicitFallbackUrl);
         if (fb?.url) {
           resolved = fb;
+        } else if (title) {
+          const synthBuf = buildServerSynthWavBuffer(title, artist);
+          sendBufferedAudioWithRange(req, res, synthBuf, 'audio/wav');
+          return;
         } else {
           res.status(404).json({ error: 'Stream directo no disponible' });
           return;
