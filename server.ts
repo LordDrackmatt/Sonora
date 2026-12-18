@@ -3905,6 +3905,532 @@ app.get('/api/catalog/full-track', async (req, res) => {
   }
 });
 
+interface ResolvedServerAudioStream {
+  url: string;
+  userAgent: string;
+  mimeType: string;
+  isFull: boolean;
+}
+
+const serverYtStreamCache = new Map<string, { ts: number; stream: ResolvedServerAudioStream | null }>();
+const serverFallbackAudioCache = new Map<
+  string,
+  { ts: number; stream: ResolvedServerAudioStream | null }
+>();
+let cachedScClientId: { ts: number; id: string | null } | null = null;
+
+async function getSoundCloudClientIdServer(): Promise<string | null> {
+  if (cachedScClientId && Date.now() - cachedScClientId.ts < 6 * 60 * 60 * 1000) {
+    return cachedScClientId.id;
+  }
+  try {
+    const html = await fetch('https://soundcloud.com', {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(3500),
+    }).then((r) => (r.ok ? r.text() : ''));
+    const scriptUrls = Array.from(
+      html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
+    ).map((m) => m[0]);
+    for (const su of scriptUrls.slice(-4)) {
+      const js = await fetch(su, { signal: AbortSignal.timeout(3000) }).then((r) =>
+        r.ok ? r.text() : '',
+      );
+      const match = js.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
+      if (match?.[1]) {
+        cachedScClientId = { ts: Date.now(), id: match[1] };
+        return match[1];
+      }
+    }
+  } catch {
+    // Ignore SoundCloud bootstrap error
+  }
+  cachedScClientId = { ts: Date.now(), id: null };
+  return null;
+}
+
+async function resolveYtDirectStreamForIds(
+  videoIds: string[],
+): Promise<ResolvedServerAudioStream | null> {
+  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
+  if (validIds.length === 0) return null;
+
+  const cacheKey = validIds.join(',');
+  const cached = serverYtStreamCache.get(cacheKey);
+  if (cached) {
+    const ttl = cached.stream ? 40 * 60 * 1000 : 3 * 60 * 1000;
+    if (Date.now() - cached.ts < ttl) return cached.stream;
+  }
+
+  interface InnertubeClientCfg {
+    ua: string;
+    headers?: Record<string, string>;
+    client: Record<string, unknown>;
+  }
+
+  const clients: InnertubeClientCfg[] = [
+    {
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      headers: { 'X-YouTube-Client-Name': '28', 'X-YouTube-Client-Version': '1.60.19' },
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32,
+        hl: 'es',
+        gl: 'ES',
+      },
+    },
+    {
+      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      headers: { 'X-YouTube-Client-Name': '5', 'X-YouTube-Client-Version': '20.10.4' },
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+        hl: 'es',
+        gl: 'ES',
+      },
+    },
+    {
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; es_ES) gzip',
+      headers: { 'X-YouTube-Client-Name': '3', 'X-YouTube-Client-Version': '20.10.38' },
+      client: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        androidSdkVersion: 34,
+        hl: 'es',
+        gl: 'ES',
+      },
+    },
+  ];
+
+  for (const videoId of validIds) {
+    for (const cfg of clients) {
+      try {
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': cfg.ua,
+            ...(cfg.headers || {}),
+          },
+          body: JSON.stringify({
+            context: { client: cfg.client },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+          signal: AbortSignal.timeout(3200),
+        });
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as {
+          playabilityStatus?: { status?: string };
+          streamingData?: {
+            adaptiveFormats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
+            formats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
+          };
+        };
+        if (json.playabilityStatus?.status !== 'OK') continue;
+        const adaptive = json.streamingData?.adaptiveFormats ?? [];
+        const audioMp4 = adaptive
+          .filter((f) => Boolean(f.url) && /^audio\/mp4/i.test(f.mimeType || ''))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const progressive = (json.streamingData?.formats ?? [])
+          .filter((f) => Boolean(f.url) && /mp4/i.test(f.mimeType || ''))
+          .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+        const picked = audioMp4[0] ?? progressive[0];
+        if (picked?.url) {
+          const resolved: ResolvedServerAudioStream = {
+            url: picked.url,
+            userAgent: cfg.ua,
+            mimeType: (picked.mimeType || 'audio/mp4').split(';')[0].trim(),
+            isFull: true,
+          };
+          serverYtStreamCache.set(cacheKey, { ts: Date.now(), stream: resolved });
+          return resolved;
+        }
+      } catch {
+        // Try next client
+      }
+    }
+  }
+
+  serverYtStreamCache.set(cacheKey, { ts: Date.now(), stream: null });
+  return null;
+}
+
+async function resolveSoundCloudProgressiveFull(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+): Promise<ResolvedServerAudioStream | null> {
+  if (!title.trim()) return null;
+  const clientId = await getSoundCloudClientIdServer();
+  if (!clientId) return null;
+
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+
+  try {
+    const sr = await fetch(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=6&client_id=${encodeURIComponent(clientId)}`,
+      { signal: AbortSignal.timeout(3000) },
+    );
+    if (!sr.ok) return null;
+    const data = (await sr.json()) as {
+      collection?: Array<{
+        title?: string;
+        duration?: number;
+        policy?: string;
+        user?: { username?: string };
+        media?: {
+          transcodings?: Array<{
+            url?: string;
+            format?: { protocol?: string; mime_type?: string };
+          }>;
+        };
+      }>;
+    };
+    for (const item of data.collection ?? []) {
+      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000) continue;
+      const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
+      const itemUserNorm = normalizeMatchKey(item.user?.username || '');
+      const titleMatches =
+        itemTitleNorm === wantTitleNorm ||
+        (wantTitleNorm.length >= 3 &&
+          (itemTitleNorm.includes(wantTitleNorm) || wantTitleNorm.includes(itemTitleNorm)));
+      if (!titleMatches) continue;
+      if (
+        wantArtistNorm &&
+        !itemUserNorm.includes(wantArtistNorm) &&
+        !itemTitleNorm.includes(wantArtistNorm)
+      ) {
+        continue;
+      }
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        if (diff > 35) continue;
+      }
+      const prog = (item.media?.transcodings ?? []).find(
+        (t) =>
+          t.url &&
+          t.format?.protocol === 'progressive' &&
+          /mpeg|mp4/i.test(t.format?.mime_type || ''),
+      );
+      if (!prog?.url) continue;
+      const uResp = await fetch(
+        `${prog.url}?client_id=${encodeURIComponent(clientId)}`,
+        { signal: AbortSignal.timeout(2500) },
+      );
+      if (!uResp.ok) continue;
+      const uJson = (await uResp.json()) as { url?: string };
+      if (!uJson.url) continue;
+      // Confirm it is genuinely a full-length audio file (> 700 KB) and not a 30s snippet
+      const probe = await fetch(uJson.url, {
+        headers: { Range: 'bytes=0-1' },
+        signal: AbortSignal.timeout(2500),
+      });
+      const cr = probe.headers.get('content-range') || '';
+      const totalBytes = Number(cr.split('/')[1] || probe.headers.get('content-length') || '0');
+      await probe.body?.cancel().catch(() => undefined);
+      if (totalBytes > 700000) {
+        return {
+          url: uJson.url,
+          userAgent: 'Sonora/1.1',
+          mimeType: (prog.format?.mime_type || 'audio/mpeg').split(';')[0].trim(),
+          isFull: true,
+        };
+      }
+    }
+  } catch {
+    // Ignore SoundCloud search failures
+  }
+  return null;
+}
+
+async function resolveServerFullTrackStream(
+  videoIds: string[],
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<ResolvedServerAudioStream | null> {
+  const ytStream = await resolveYtDirectStreamForIds(videoIds);
+  if (ytStream) return ytStream;
+
+  const scKey = `sc::${normalizeMatchKey(title)}::${normalizeArtistKey(artist)}`;
+  const cachedSc = serverYtStreamCache.get(scKey);
+  if (cachedSc) {
+    const ttl = cachedSc.stream ? 25 * 60 * 1000 : 5 * 60 * 1000;
+    if (Date.now() - cachedSc.ts < ttl) return cachedSc.stream;
+  }
+
+  const scStream = await resolveSoundCloudProgressiveFull(title, artist, durationSec);
+  serverYtStreamCache.set(scKey, { ts: Date.now(), stream: scStream });
+  return scStream;
+}
+
+async function resolveServerFallbackAudio(
+  title: string,
+  artist: string,
+  explicitFallbackUrl?: string,
+): Promise<ResolvedServerAudioStream | null> {
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+
+  const cached = serverFallbackAudioCache.get(cacheKey);
+  if (cached) {
+    const ttl = cached.stream ? 12 * 60 * 1000 : 2 * 60 * 1000;
+    if (Date.now() - cached.ts < ttl) return cached.stream;
+  }
+
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+
+  if (cleanTitle) {
+    // 1. iTunes Search (stable M4A audio/mp4 URLs compatible with iOS Safari & Android Chrome)
+    const term = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const itJson = await fetchItunesJson<{
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        previewUrl?: string;
+      }>;
+    }>(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&country=ES&limit=8`,
+      3000,
+    );
+    const itRows = (itJson?.results ?? []).filter((r) => Boolean(r.previewUrl));
+    const itBest =
+      itRows.find(
+        (r) =>
+          (!primaryArtist || (r.artistName && artistNamesMatch(r.artistName, primaryArtist))) &&
+          r.trackName &&
+          normalizeMatchKey(cleanLyricsTrackTitle(r.trackName) || r.trackName) === wantTitleNorm,
+      ) ??
+      itRows.find(
+        (r) => !primaryArtist || (r.artistName && artistNamesMatch(r.artistName, primaryArtist)),
+      ) ??
+      itRows[0];
+
+    if (itBest?.previewUrl) {
+      const stream: ResolvedServerAudioStream = {
+        url: itBest.previewUrl,
+        userAgent: 'Sonora/1.1',
+        mimeType: 'audio/mp4',
+        isFull: false,
+      };
+      serverFallbackAudioCache.set(cacheKey, { ts: Date.now(), stream });
+      return stream;
+    }
+
+    // 2. Deezer Search fallback (fresh MP3 preview URL)
+    const dzQuery = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const dzJson = await fetchDeezerJson<{
+      data?: Array<{
+        title?: string;
+        preview?: string;
+        artist?: { name?: string };
+      }>;
+    }>(`https://api.deezer.com/search/track?q=${encodeURIComponent(dzQuery)}&limit=6`, 3000);
+    const dzRows = (dzJson?.data ?? []).filter((r) => Boolean(r.preview));
+    const dzBest =
+      dzRows.find(
+        (r) => !primaryArtist || (r.artist?.name && artistNamesMatch(r.artist.name, primaryArtist)),
+      ) ?? dzRows[0];
+
+    if (dzBest?.preview) {
+      const stream: ResolvedServerAudioStream = {
+        url: dzBest.preview,
+        userAgent: 'Sonora/1.1',
+        mimeType: 'audio/mpeg',
+        isFull: false,
+      };
+      serverFallbackAudioCache.set(cacheKey, { ts: Date.now(), stream });
+      return stream;
+    }
+  }
+
+  if (explicitFallbackUrl) {
+    return {
+      url: explicitFallbackUrl,
+      userAgent: 'Sonora/1.1',
+      mimeType: explicitFallbackUrl.includes('.m4a') ? 'audio/mp4' : 'audio/mpeg',
+      isFull: false,
+    };
+  }
+
+  serverFallbackAudioCache.set(cacheKey, { ts: Date.now(), stream: null });
+  return null;
+}
+
+app.get('/api/catalog/prefetch-stream', async (req, res) => {
+  const idsRaw = typeof req.query['ids'] === 'string' ? req.query['ids'].trim() : '';
+  const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const artist =
+    typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const durationSec = Number(req.query['durationSec'] || 0) || undefined;
+  const videoIds = idsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id))
+    .slice(0, 3);
+
+  try {
+    const [fullStream, fallbackStream] = await Promise.all([
+      resolveServerFullTrackStream(videoIds, title, artist, durationSec),
+      title ? resolveServerFallbackAudio(title, artist) : Promise.resolve(null),
+    ]);
+    res.json({
+      hasFull: Boolean(fullStream),
+      hasFallback: Boolean(fallbackStream),
+    });
+  } catch {
+    res.json({ hasFull: false, hasFallback: false });
+  }
+});
+
+app.all('/api/catalog/track-stream', async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.status(405).end();
+    return;
+  }
+
+  const idsRaw = typeof req.query['ids'] === 'string' ? req.query['ids'].trim() : '';
+  const singleId = typeof req.query['videoId'] === 'string' ? req.query['videoId'].trim() : '';
+  const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const artist =
+    typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const durationSec = Number(req.query['durationSec'] || 0) || undefined;
+  const mode = typeof req.query['mode'] === 'string' ? req.query['mode'].trim() : 'auto';
+  const explicitFallbackUrl =
+    typeof req.query['fallbackUrl'] === 'string' ? req.query['fallbackUrl'].trim().slice(0, 800) : '';
+
+  const videoIds = [singleId, ...idsRaw.split(',')]
+    .map((s) => s.trim())
+    .filter((id, idx, arr) => /^[a-zA-Z0-9_-]{11}$/.test(id) && arr.indexOf(id) === idx)
+    .slice(0, 3);
+
+  const controller = new AbortController();
+  req.on('close', () => controller.abort());
+
+  try {
+    let resolved: ResolvedServerAudioStream | null = null;
+    if (mode === 'full') {
+      resolved = await resolveServerFullTrackStream(videoIds, title, artist, durationSec);
+    } else if (mode === 'fallback') {
+      resolved =
+        (await resolveServerFallbackAudio(title, artist, explicitFallbackUrl)) ??
+        (await resolveServerFullTrackStream(videoIds, title, artist, durationSec));
+    } else {
+      resolved =
+        (await resolveServerFullTrackStream(videoIds, title, artist, durationSec)) ??
+        (await resolveServerFallbackAudio(title, artist, explicitFallbackUrl));
+    }
+
+    if (!resolved?.url) {
+      res.status(404).json({ error: 'Stream directo no disponible' });
+      return;
+    }
+
+    const fetchUpstream = async (stream: ResolvedServerAudioStream): Promise<Response | null> => {
+      let targetUrl = await assertSafePublicAudioUrl(stream.url);
+      let upstream: Response | null = null;
+      const reqHeaders: Record<string, string> = {
+        'User-Agent': stream.userAgent || 'Sonora/1.1',
+        Accept: '*/*',
+      };
+      if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+        reqHeaders['Range'] = req.headers.range.trim();
+      }
+      for (let hop = 0; hop < 4; hop += 1) {
+        upstream = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: reqHeaders,
+        });
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const loc = upstream.headers.get('location');
+          await upstream.body?.cancel().catch(() => undefined);
+          if (!loc) break;
+          targetUrl = await assertSafePublicAudioUrl(new URL(loc, targetUrl).toString());
+          continue;
+        }
+        break;
+      }
+      return upstream;
+    };
+
+    let upstream = await fetchUpstream(resolved);
+
+    // Retry once with invalidated cache if upstream expired (403/410)
+    if (upstream && (upstream.status === 403 || upstream.status === 410)) {
+      await upstream.body?.cancel().catch(() => undefined);
+      if (videoIds.length > 0) serverYtStreamCache.delete(videoIds.join(','));
+      const cleanTitle = cleanLyricsTrackTitle(title) || title;
+      const primaryArtist =
+        artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+      serverFallbackAudioCache.delete(
+        `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`,
+      );
+      resolved =
+        mode === 'full'
+          ? await resolveServerFullTrackStream(videoIds, title, artist, durationSec)
+          : await resolveServerFallbackAudio(title, artist, explicitFallbackUrl);
+      upstream = resolved?.url ? await fetchUpstream(resolved) : null;
+    }
+
+    if (!upstream || (!upstream.ok && upstream.status !== 206) || !upstream.body) {
+      await upstream?.body?.cancel().catch(() => undefined);
+      res.status(502).json({ error: 'No se pudo abrir el flujo de audio' });
+      return;
+    }
+
+    const contentType = upstream.headers.get('content-type') || resolved?.mimeType || 'audio/mp4';
+    res.status(upstream.status === 206 ? 206 : 200);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    if (req.method === 'HEAD') {
+      await upstream.body.cancel().catch(() => undefined);
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as import('node:stream/web').ReadableStream,
+    );
+    nodeStream.on('error', () => {
+      if (!res.headersSent) res.status(502).end();
+      else res.end();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError' && !res.headersSent) {
+      res.status(502).json({ error: 'Error transmitiendo audio' });
+    }
+  }
+});
+
 // Hydrate any album's full tracklist & cross-verified real metadata
 app.get('/api/catalog/album', async (req, res) => {
   const id = typeof req.query['id'] === 'string' ? req.query['id'].trim() : '';
