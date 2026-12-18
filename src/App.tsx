@@ -923,8 +923,39 @@ export default function App() {
         else if (action === 'next') handleNextTrack();
         else if (action === 'prev') handlePrevTrack();
       },
+      (advancedTrackId) => {
+        const state = playbackRef.current;
+        const candidate =
+          tracksById[advancedTrackId] ||
+          state.queue.find((t) => t.id === advancedTrackId) ||
+          state.playbackContext.find((t) => t.id === advancedTrackId);
+        if (!candidate) return;
+        setTracksById((prev) => (prev[candidate.id] ? prev : { ...prev, [candidate.id]: candidate }));
+        if (state.queue[0]?.id === candidate.id) {
+          setQueue((prev) => prev.slice(1));
+        }
+        setCurrentTrackId(candidate.id);
+        setIsPlaying(true);
+        setPositionSec(0);
+        setDurationSec(
+          candidate.isLive ? 0 : Math.max(10, Math.round(candidate.durationMs / 1000)),
+        );
+        audioEngine.syncCurrentTrackMetadata(candidate);
+        const entry: HistoryItem = {
+          id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          trackId: candidate.id,
+          title: candidate.title,
+          artist: candidate.artist,
+          coverUrl: candidate.coverUrl,
+          playedAtMs: Date.now(),
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 40));
+        if (state.fbUser) {
+          void recordHistoryToFirestore(state.fbUser.uid, entry);
+        }
+      },
     );
-  }, [handleNextTrack, handlePrevTrack, showToast]);
+  }, [handleNextTrack, handlePrevTrack, showToast, tracksById]);
 
   const handleTogglePlay = useCallback(() => {
     if (!currentTrack) return;
@@ -977,8 +1008,9 @@ export default function App() {
     handlePrevTrack,
   };
 
-  // Lock-screen & background OS Media Session controls + metadata
+  // Lock-screen & background OS Media Session controls + metadata (web/PWA only; native APK uses SonoraMediaService)
   useEffect(() => {
+    if (isNativeApp()) return;
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
     if (!currentTrack) {
@@ -1067,6 +1099,7 @@ export default function App() {
   }, [currentTrack, isPlaying]);
 
   useEffect(() => {
+    if (isNativeApp()) return;
     if (
       typeof navigator === 'undefined' ||
       !('mediaSession' in navigator) ||
@@ -1649,16 +1682,22 @@ export default function App() {
 
   useEffect(() => {
     if (!isPlaying) return;
-    const nextTrack = queue[0] ?? upcomingContext[0];
-    if (
-      nextTrack &&
-      nextTrack.source !== 'catalog' &&
-      nextTrack.source !== 'radio' &&
-      nextTrack.source !== 'podcast'
-    ) {
-      audioEngine.prefetchTrack(nextTrack);
+    if (repeatMode === 'one' && currentTrack) {
+      audioEngine.prefetchTrack(currentTrack);
+      return;
     }
-  }, [isPlaying, queue, upcomingContext]);
+    let nextTrack: Track | undefined = queue[0] ?? upcomingContext[0];
+    if (!nextTrack && repeatMode === 'all' && playbackContext.length > 0) {
+      nextTrack = playbackContext[0];
+    }
+    if (shuffle && playbackContext.length > 1 && queue.length === 0) {
+      const pool = playbackContext.filter((t) => t.id !== currentTrackId);
+      if (pool.length > 0) {
+        nextTrack = pool[0];
+      }
+    }
+    audioEngine.prefetchTrack(nextTrack ?? null);
+  }, [isPlaying, queue, upcomingContext, playbackContext, repeatMode, shuffle, currentTrack, currentTrackId]);
 
   // Radio stations loader
   useEffect(() => {
