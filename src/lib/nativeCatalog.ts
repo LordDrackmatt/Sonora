@@ -1899,12 +1899,186 @@ function extractCandidatesFromPlayerResponse(
   return out;
 }
 
+const nativeScClientCache: { ts: number; id: string | null } = { ts: 0, id: null };
+const nativeScCandidatesCache = new Map<
+  string,
+  { ts: number; candidates: NativeAudioCandidate[] }
+>();
+const NATIVE_SC_UNWANTED_RE =
+  /\b(remix|bootleg|slowed|reverb|sped up|nightcore|mashup|cover|karaoke|instrumental|8d|tribute|parody|1 hour|loop|chipmunk|bass boosted)\b/i;
+
+async function getSoundCloudClientIdNative(): Promise<string | null> {
+  if (nativeScClientCache.id && Date.now() - nativeScClientCache.ts < 6 * 60 * 60 * 1000) {
+    return nativeScClientCache.id;
+  }
+  try {
+    const htmlRes = await httpRequestText('https://soundcloud.com', {
+      headers: { 'User-Agent': UA_HEADER },
+      timeoutMs: 3200,
+    });
+    if (!htmlRes.ok || !htmlRes.text) return null;
+    const scriptUrls = Array.from(
+      htmlRes.text.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
+    ).map((m) => m[0]);
+    for (const su of scriptUrls.slice(-4)) {
+      const jsRes = await httpRequestText(su, { timeoutMs: 2800 });
+      const match = jsRes.ok ? jsRes.text.match(/client_id:"([a-zA-Z0-9]{20,40})"/) : null;
+      if (match?.[1]) {
+        nativeScClientCache.ts = Date.now();
+        nativeScClientCache.id = match[1];
+        return match[1];
+      }
+    }
+  } catch {
+    // Ignore SoundCloud bootstrap failures
+  }
+  return null;
+}
+
+async function resolveSoundCloudCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+  const cached = nativeScCandidatesCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 25 * 60 * 1000) {
+    return cached.candidates;
+  }
+
+  const clientId = await getSoundCloudClientIdNative();
+  if (!clientId) return [];
+
+  const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const wantVariant = NATIVE_SC_UNWANTED_RE.test(title);
+
+  try {
+    const sr = await fetchJsonSafe<{
+      collection?: Array<{
+        id?: number;
+        title?: string;
+        duration?: number;
+        policy?: string;
+        user?: { username?: string };
+        publisher_metadata?: { artist?: string };
+        media?: {
+          transcodings?: Array<{
+            url?: string;
+            format?: { protocol?: string; mime_type?: string };
+          }>;
+        };
+      }>;
+    }>(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=15&client_id=${encodeURIComponent(clientId)}`,
+      { timeoutMs: 3200 },
+    );
+
+    const scored: Array<{
+      score: number;
+      trackId: string;
+      transcodingUrl: string;
+      isProgressive: boolean;
+    }> = [];
+
+    for (const item of sr?.collection ?? []) {
+      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000 || (item.duration || 0) > 540000) {
+        continue;
+      }
+      if (!wantVariant && NATIVE_SC_UNWANTED_RE.test(item.title)) continue;
+      const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
+      const itemUserNorm = normalizeMatchKey(item.user?.username || '');
+      const itemPubNorm = normalizeMatchKey(item.publisher_metadata?.artist || '');
+      const titleMatches =
+        itemTitleNorm === wantTitleNorm ||
+        (wantTitleNorm.length >= 3 &&
+          (itemTitleNorm.includes(wantTitleNorm) || wantTitleNorm.includes(itemTitleNorm)));
+      if (!titleMatches) continue;
+      const artistMatches =
+        !wantArtistNorm ||
+        itemUserNorm.includes(wantArtistNorm) ||
+        itemPubNorm.includes(wantArtistNorm) ||
+        itemTitleNorm.includes(wantArtistNorm);
+      if (!artistMatches) continue;
+
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        if (diff > 28) continue;
+      }
+
+      const trans = item.media?.transcodings ?? [];
+      const prog = trans.find(
+        (t) =>
+          t.url &&
+          t.format?.protocol === 'progressive' &&
+          /mpeg|mp4/i.test(t.format?.mime_type || ''),
+      );
+      const hls = trans.find(
+        (t) =>
+          t.url &&
+          t.format?.protocol === 'hls' &&
+          !/encrypted/i.test(t.format?.mime_type || '') &&
+          (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
+      );
+      const chosen = prog ?? hls;
+      if (!chosen?.url) continue;
+
+      let score = 0;
+      if (itemTitleNorm === wantTitleNorm) score += 20;
+      if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
+      if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
+      if (chosen.format?.protocol === 'progressive') score += 8;
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        score += Math.max(0, 15 - diff);
+      }
+
+      scored.push({
+        score,
+        trackId: `sc_${item.id || 'tr'}`,
+        transcodingUrl: chosen.url,
+        isProgressive: chosen.format?.protocol === 'progressive',
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const out: NativeAudioCandidate[] = [];
+    for (const cand of scored.slice(0, 3)) {
+      const uJson = await fetchJsonSafe<{ url?: string }>(
+        `${cand.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
+        { timeoutMs: 2500 },
+      );
+      if (uJson?.url) {
+        out.push({
+          url: uJson.url,
+          userAgent: 'Sonora/1.1',
+          videoId: cand.trackId,
+        });
+      }
+    }
+
+    if (out.length > 0) {
+      nativeScCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function resolveNativeDirectAudioCandidates(
   videoIds: string[],
+  title?: string,
+  artist?: string,
+  durationSec?: number,
 ): Promise<NativeAudioCandidate[]> {
-  if (!isNative() || videoIds.length === 0) return [];
+  if (!isNative() || (videoIds.length === 0 && !title)) return [];
   const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
-  if (validIds.length === 0) return [];
 
   const cleanPlayerUrl = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
@@ -2059,7 +2233,7 @@ export async function resolveNativeDirectAudioCandidates(
           collected.push(c);
         }
       }
-      if (collected.length > 0) return collected;
+      if (collected.length > 0) break;
     }
 
     const perVideo: NativeAudioCandidate[] = [];
@@ -2092,15 +2266,30 @@ export async function resolveNativeDirectAudioCandidates(
           collected.push(c);
         }
       }
-      return collected;
+      break;
+    }
+  }
+
+  if (title) {
+    const scCandidates = await resolveSoundCloudCandidatesNative(title, artist || '', durationSec);
+    for (const sc of scCandidates) {
+      if (!seenUrls.has(sc.url)) {
+        seenUrls.add(sc.url);
+        collected.push(sc);
+      }
     }
   }
 
   return collected;
 }
 
-export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<string | null> {
-  const candidates = await resolveNativeDirectAudioCandidates(videoIds);
+export async function resolveNativeDirectAudioUrl(
+  videoIds: string[],
+  title?: string,
+  artist?: string,
+  durationSec?: number,
+): Promise<string | null> {
+  const candidates = await resolveNativeDirectAudioCandidates(videoIds, title, artist, durationSec);
   return candidates[0]?.url ?? null;
 }
 

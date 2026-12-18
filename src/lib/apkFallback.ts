@@ -70,10 +70,20 @@ export function getNativePlatform(): 'android' | 'ios' | 'web' {
 export function isMobileWebBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
-  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile|Tablet/i.test(ua)) {
     return true;
   }
-  return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) {
+    return true;
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(pointer: coarse)')?.matches &&
+    (navigator.maxTouchPoints || 0) > 0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function getApiBaseUrl(): string {
@@ -219,19 +229,27 @@ export async function fetchFallbackAudioUrl(
 
 export async function fetchFullTrackDirectAudioCandidates(
   videoIds: string[],
+  title?: string,
+  artist?: string,
+  durationSec?: number,
 ): Promise<NativeAudioCandidate[]> {
-  if (!isNativeApp() || videoIds.length === 0) return [];
+  if (!isNativeApp() || (videoIds.length === 0 && !title)) return [];
   try {
-    return await resolveNativeDirectAudioCandidates(videoIds);
+    return await resolveNativeDirectAudioCandidates(videoIds, title, artist, durationSec);
   } catch {
     return [];
   }
 }
 
-export async function fetchFullTrackDirectAudioUrl(videoIds: string[]): Promise<string | null> {
-  if (!isNativeApp() || videoIds.length === 0) return null;
+export async function fetchFullTrackDirectAudioUrl(
+  videoIds: string[],
+  title?: string,
+  artist?: string,
+  durationSec?: number,
+): Promise<string | null> {
+  if (!isNativeApp() || (videoIds.length === 0 && !title)) return null;
   try {
-    return await resolveNativeDirectAudioUrl(videoIds);
+    return await resolveNativeDirectAudioUrl(videoIds, title, artist, durationSec);
   } catch {
     return null;
   }
