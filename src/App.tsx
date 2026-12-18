@@ -263,6 +263,10 @@ export default function App() {
   const [selectedHomeStyle, setSelectedHomeStyle] = useState<string>('rock');
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [styleMenuAlignRight, setStyleMenuAlignRight] = useState(true);
+  const [madeForYouItems, setMadeForYouItems] = useState<
+    Array<{ id: string; name: string; coverUrl: string; reasonLabel: string }>
+  >([]);
+  const [loadingMadeForYou, setLoadingMadeForYou] = useState(false);
   const styleMenuRef = useRef<HTMLDivElement>(null);
   const [newReleases, setNewReleases] = useState<
     Array<{
@@ -2237,40 +2241,220 @@ export default function App() {
 
   const homeVisiblePlaylists = playlists;
 
+  const savedPlaylistIdsSet = useMemo(() => new Set(playlists.map((p) => p.id)), [playlists]);
+  const savedPlaylistNamesSet = useMemo(
+    () =>
+      new Set(
+        playlists
+          .map((p) => p.name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim())
+          .filter(Boolean),
+      ),
+    [playlists],
+  );
+
+  const personalRecSeeds = useMemo(() => {
+    const scores = new Map<
+      string,
+      { label: string; query: string; weight: number; reasonLabel: string }
+    >();
+    const normalizeSeedKey = (val: string) =>
+      val.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const isValidArtist = (name: string) => {
+      const clean = name.trim();
+      return clean.length >= 2 && clean.toLowerCase() !== 'varios' && clean.toLowerCase() !== 'radio';
+    };
+    const isValidGenre = (genre: string) => {
+      const clean = genre.trim();
+      const low = clean.toLowerCase();
+      return (
+        clean.length >= 3 &&
+        low !== 'spotify' &&
+        low !== 'importada' &&
+        low !== 'radio' &&
+        low !== 'podcast' &&
+        low !== 'música' &&
+        low !== 'musica'
+      );
+    };
+    const addSeed = (label: string, query: string, weight: number, reasonLabel: string) => {
+      const key = normalizeSeedKey(label);
+      if (!key) return;
+      const existing = scores.get(key);
+      if (existing) {
+        existing.weight += weight;
+        if (weight >= 4 && existing.reasonLabel.startsWith('Según tus listas')) {
+          existing.reasonLabel = reasonLabel;
+        }
+      } else {
+        scores.set(key, { label: label.trim(), query: query.trim(), weight, reasonLabel });
+      }
+    };
+
+    // 1. Mis artistas seguidos
+    for (const artistName of followedArtistsList.slice(0, 12)) {
+      if (isValidArtist(artistName)) {
+        addSeed(artistName, artistName, 5, `De tus artistas · ${artistName}`);
+      }
+      const meta = followedArtistMeta[artistName];
+      for (const g of (meta?.genres ?? []).slice(0, 2)) {
+        if (isValidGenre(g)) {
+          addSeed(g, `${g} hits`, 2.5, `Según tus artistas · ${g}`);
+        }
+      }
+    }
+
+    // 2. Mis reproducciones (historial reciente)
+    for (const h of history.slice(0, 30)) {
+      const tr = tracksById[h.trackId];
+      if (tr && (tr.source === 'radio' || tr.source === 'podcast')) continue;
+      const artistName = (h.artist || tr?.artist || '').split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+      if (isValidArtist(artistName)) {
+        addSeed(artistName, artistName, 3, `Porque escuchas a ${artistName}`);
+      }
+      if (tr?.genre && isValidGenre(tr.genre)) {
+        addSeed(tr.genre, `${tr.genre} mix`, 1.5, `Por tus reproducciones · ${tr.genre}`);
+      }
+    }
+
+    // 3. Mis listas y favoritos (solo como semillas, nunca mostrar las listas guardadas)
+    for (const pl of playlists.slice(0, 10)) {
+      for (const tid of pl.trackIds.slice(0, 25)) {
+        const tr = tracksById[tid];
+        if (!tr || tr.source === 'radio' || tr.source === 'podcast') continue;
+        const primaryArtist = tr.artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+        if (isValidArtist(primaryArtist)) {
+          addSeed(primaryArtist, primaryArtist, 1.8, `Según tus listas · ${primaryArtist}`);
+        }
+        if (tr.genre && isValidGenre(tr.genre)) {
+          addSeed(tr.genre, `${tr.genre} playlist`, 1.2, `Según tus listas · ${tr.genre}`);
+        }
+      }
+    }
+    for (const fid of favoriteIds.slice(0, 25)) {
+      const tr = tracksById[fid];
+      if (!tr || tr.source === 'radio' || tr.source === 'podcast') continue;
+      const primaryArtist = tr.artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+      if (isValidArtist(primaryArtist)) {
+        addSeed(primaryArtist, primaryArtist, 2.2, `Por tus me gusta · ${primaryArtist}`);
+      }
+      if (tr.genre && isValidGenre(tr.genre)) {
+        addSeed(tr.genre, `${tr.genre} hits`, 1.2, `Por tus me gusta · ${tr.genre}`);
+      }
+    }
+
+    return Array.from(scores.values())
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 5);
+  }, [followedArtistsList, followedArtistMeta, history, playlists, favoriteIds, tracksById]);
+
+  const personalRecSeedsKey = useMemo(
+    () => personalRecSeeds.map((s) => `${s.label}:${s.reasonLabel}`).join('|'),
+    [personalRecSeeds],
+  );
+
+  useEffect(() => {
+    if (personalRecSeeds.length === 0) {
+      setMadeForYouItems([]);
+      setLoadingMadeForYou(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingMadeForYou(true);
+
+    Promise.all(
+      personalRecSeeds.map(async (seed) => {
+        try {
+          const data = await searchCatalog(seed.query, controller.signal);
+          return { seed, playlists: data.playlists ?? [] };
+        } catch {
+          return { seed, playlists: [] };
+        }
+      }),
+    )
+      .then((groups) => {
+        if (controller.signal.aborted) return;
+        const picked: Array<{ id: string; name: string; coverUrl: string; reasonLabel: string }> = [];
+        const seenIds = new Set<string>(savedPlaylistIdsSet);
+        const seenNames = new Set<string>(savedPlaylistNamesSet);
+        const normalizeName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+        // Interleave results round-robin across seeds for variety
+        for (let round = 0; round < 4 && picked.length < 8; round += 1) {
+          for (const g of groups) {
+            if (picked.length >= 8) break;
+            const candidates = g.playlists.filter((p) => Boolean(p.id && p.name && p.coverUrl));
+            const pl = candidates[round];
+            if (!pl) continue;
+            const norm = normalizeName(pl.name);
+            if (seenIds.has(pl.id) || (norm && seenNames.has(norm))) continue;
+            seenIds.add(pl.id);
+            if (norm) seenNames.add(norm);
+            picked.push({
+              id: pl.id,
+              name: pl.name,
+              coverUrl: pl.coverUrl,
+              reasonLabel: g.seed.reasonLabel,
+            });
+          }
+        }
+        setMadeForYouItems(picked);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingMadeForYou(false);
+      });
+
+    return () => controller.abort();
+  }, [personalRecSeedsKey, savedPlaylistIdsSet, savedPlaylistNamesSet]);
+
   const madeForYouRecommended = useMemo(() => {
-    const picked: Array<{ id: string; name: string; coverUrl: string; styleLabel: string }> = [];
-    const seen = new Set<string>();
+    const picked: Array<{ id: string; name: string; coverUrl: string; reasonLabel: string }> = [];
+    const seenIds = new Set<string>(savedPlaylistIdsSet);
+    const seenNames = new Set<string>(savedPlaylistNamesSet);
+    const normalizeName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+    for (const item of madeForYouItems) {
+      const norm = normalizeName(item.name);
+      if (seenIds.has(item.id) || (norm && seenNames.has(norm))) continue;
+      seenIds.add(item.id);
+      if (norm) seenNames.add(norm);
+      picked.push(item);
+      if (picked.length >= 8) return picked;
+    }
+
     for (const styleGroup of recommendedStyles) {
       for (const pl of styleGroup.playlists.slice(0, 1)) {
-        if (!seen.has(pl.id)) {
-          seen.add(pl.id);
-          picked.push({
-            id: pl.id,
-            name: pl.name,
-            coverUrl: pl.coverUrl,
-            styleLabel: styleGroup.label,
-          });
-        }
+        if (picked.length >= 8) return picked;
+        const norm = normalizeName(pl.name);
+        if (seenIds.has(pl.id) || (norm && seenNames.has(norm))) continue;
+        seenIds.add(pl.id);
+        if (norm) seenNames.add(norm);
+        picked.push({
+          id: pl.id,
+          name: pl.name,
+          coverUrl: pl.coverUrl,
+          reasonLabel: `Mix de ${styleGroup.label}`,
+        });
       }
     }
     if (picked.length < 8) {
       for (const styleGroup of recommendedStyles) {
         for (const pl of styleGroup.playlists.slice(1)) {
-          if (picked.length >= 8) break;
-          if (!seen.has(pl.id)) {
-            seen.add(pl.id);
-            picked.push({
-              id: pl.id,
-              name: pl.name,
-              coverUrl: pl.coverUrl,
-              styleLabel: styleGroup.label,
-            });
-          }
+          if (picked.length >= 8) return picked;
+          const norm = normalizeName(pl.name);
+          if (seenIds.has(pl.id) || (norm && seenNames.has(norm))) continue;
+          seenIds.add(pl.id);
+          if (norm) seenNames.add(norm);
+          picked.push({
+            id: pl.id,
+            name: pl.name,
+            coverUrl: pl.coverUrl,
+            reasonLabel: `Mix de ${styleGroup.label}`,
+          });
         }
       }
     }
     return picked.slice(0, 8);
-  }, [recommendedStyles]);
+  }, [madeForYouItems, recommendedStyles, savedPlaylistIdsSet, savedPlaylistNamesSet]);
 
   return (
     <div
@@ -3081,43 +3265,7 @@ export default function App() {
                   </button>
                 </div>
 
-                {homeVisiblePlaylists.length > 0 ? (
-                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2.5">
-                    {homeVisiblePlaylists.map((pl) => {
-                      const plTracks = pl.trackIds
-                        .map((id) => tracksById[id])
-                        .filter((t): t is Track => Boolean(t));
-                      return (
-                        <div
-                          key={pl.id}
-                          onClick={() => navigateTo({ type: 'playlist', playlistId: pl.id })}
-                          className="group bg-[#181818] hover:bg-[#282828] rounded-md p-2 cursor-pointer transition-colors flex flex-col gap-2"
-                        >
-                          <div className="relative aspect-square w-full rounded overflow-hidden shadow-md">
-                            <CoverImage src={pl.coverUrl} alt={pl.name} sizeClass="w-full h-full" />
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (plTracks[0]) playTrackNow(plTracks[0], plTracks);
-                              }}
-                              aria-label={`Reproducir ${pl.name}`}
-                              className="absolute bottom-1.5 right-1.5 w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center opacity-0 translate-y-1 group-hover:opacity-100 group-hover:translate-y-0 hover:scale-105 transition-all shadow-xl"
-                            >
-                              <Play className="w-3.5 h-3.5 fill-black ml-0.5" />
-                            </button>
-                          </div>
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="text-xs font-bold text-white truncate">{pl.name}</p>
-                            <p className="text-[11px] text-zinc-400 line-clamp-2 leading-snug">
-                              {pl.description || `${pl.trackIds.length} canciones`}
-                            </p>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : loadingRecommendedStyles && madeForYouRecommended.length === 0 ? (
+                {(loadingMadeForYou || loadingRecommendedStyles) && madeForYouRecommended.length === 0 ? (
                   <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2.5">
                     {Array.from({ length: 6 }).map((_, idx) => (
                       <div key={idx} className="bg-[#181818] rounded-md p-2 space-y-2 animate-pulse">
@@ -3152,7 +3300,7 @@ export default function App() {
                         <div className="min-w-0 space-y-0.5">
                           <p className="text-xs font-bold text-white truncate">{pl.name}</p>
                           <p className="text-[11px] text-zinc-400 truncate">
-                            Mix de {pl.styleLabel}
+                            {pl.reasonLabel}
                           </p>
                         </div>
                       </div>
