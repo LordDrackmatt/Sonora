@@ -163,6 +163,7 @@ class SonoraAudioEngine {
   private ytPollTimer: number | null = null;
   private ytWatchdogTimer: number | null = null;
   private ytSuspendedToFallback = false;
+  private ytUpgradeAttemptedGen = 0;
   private ytResumePositionSec = 0;
   private ytResumeCandidates: string[] = [];
   private ytBackgroundFallbackUrl = '';
@@ -731,6 +732,21 @@ class SonoraAudioEngine {
             }
           }
           this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+          const expectedSec = tr.durationMs > 0 ? Math.round(tr.durationMs / 1000) : 0;
+          if (
+            !isNativeApp() &&
+            !this.isAndroidNative() &&
+            tr.source !== 'radio' &&
+            tr.source !== 'podcast' &&
+            tr.source !== 'catalog' &&
+            !document.hidden &&
+            this.ytUpgradeAttemptedGen !== this.playGeneration &&
+            expectedSec > 65 &&
+            audio.duration > 4 &&
+            audio.duration <= 45
+          ) {
+            void this.upgradeShortPreviewToFullYouTube(tr, this.playGeneration, this.htmlStreamGen);
+          }
         }
       });
 
@@ -1795,7 +1811,7 @@ class SonoraAudioEngine {
       } else {
         const cacheKey = this.getFullTrackCacheKey(track);
         const prefetched = this.prefetchedStreamMap.get(cacheKey);
-        if (prefetched && (prefetched.hasFull || (prefetched.hasFallback && (isMobileAudioFirst || document.hidden)))) {
+        if (prefetched && (prefetched.hasFull || (prefetched.hasFallback && document.hidden))) {
           this.ytResumeCandidates = prefetched.videoIds;
           const fastUrl = prefetched.directUrl
             ? prefetched.directUrl
@@ -1819,8 +1835,15 @@ class SonoraAudioEngine {
         }
 
         // Critical Mobile Web / Background fix: start <audio> playback SYNCHRONOUSLY inside user gesture
-        // or 'ended' transition without preceding await calls or silent WAV gaps.
-        if ((isMobileAudioFirst || document.hidden) && hasBackendServer()) {
+        // or 'ended' transition without preceding await calls or silent WAV gaps (web/PWA only, not iOS Capacitor).
+        const skipMobileAutoBecauseKnownShort =
+          Boolean(prefetched && !prefetched.hasFull && !document.hidden && prefetched.videoIds.length > 0);
+        if (
+          !isNativeApp() &&
+          (isMobileAudioFirst || document.hidden) &&
+          hasBackendServer() &&
+          !skipMobileAutoBecauseKnownShort
+        ) {
           const cachedIds = track.id.startsWith('yt_')
             ? [track.id.slice(3)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
             : this.fullTrackCache.get(cacheKey) ?? [];
@@ -1851,7 +1874,7 @@ class SonoraAudioEngine {
         }
       }
 
-      if (!isMobileAudioFirst) {
+      if (!isMobileAudioFirst && !isNativeApp()) {
         this.holdHtmlAudioSession();
       }
     }
@@ -1930,7 +1953,7 @@ class SonoraAudioEngine {
       } else {
         const videoIdsPromise = this.resolveFullTrackIds(track);
         const playerPromise =
-          document.hidden || isMobileAudioFirst ? Promise.resolve(null) : this.ensureYouTubePlayer();
+          document.hidden || isNativeApp() ? Promise.resolve(null) : this.ensureYouTubePlayer();
         const [videoIds, prewarmedPlayer] = await Promise.all([videoIdsPromise, playerPromise]);
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
@@ -1968,6 +1991,13 @@ class SonoraAudioEngine {
           }
         }
 
+        // Foreground web playback: start full YouTube stream immediately without waiting on SoundCloud/ffmpeg
+        if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
+          if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
+            return;
+          }
+        }
+
         if (hasBackendServer()) {
           const cacheKey = this.getFullTrackCacheKey(track);
           let resolvedStatus = this.prefetchedStreamMap.get(cacheKey);
@@ -1998,7 +2028,7 @@ class SonoraAudioEngine {
             if (!isMobileAudioFirst) this.holdHtmlAudioSession();
           }
 
-          if ((isMobileAudioFirst || document.hidden) && resolvedStatus.hasFallback) {
+          if ((isMobileAudioFirst || document.hidden || isNativeApp()) && resolvedStatus.hasFallback) {
             const fbUrl = buildTrackStreamUrl({
               videoIds,
               title: track.title,
@@ -2011,7 +2041,7 @@ class SonoraAudioEngine {
             if (fbOk) return;
             if (this.playGeneration !== gen || !this.isPlaying) return;
           }
-        } else if (isMobileAudioFirst || document.hidden) {
+        } else if (isMobileAudioFirst || document.hidden || isNativeApp()) {
           const directFallback = track.previewUrl || (await fetchFallbackAudioUrl(track.title, track.artist));
           if (this.playGeneration !== gen || !this.isPlaying) return;
           if (directFallback) {
@@ -2026,7 +2056,7 @@ class SonoraAudioEngine {
           return;
         }
 
-        if (!isMobileAudioFirst) {
+        if (!isNativeApp()) {
           const player = prewarmedPlayer ?? (await this.ensureYouTubePlayer());
           if (this.playGeneration !== gen || !this.isPlaying) return;
 
@@ -2136,6 +2166,58 @@ class SonoraAudioEngine {
         if (isLoop) this.clearClockTimer();
       }
       return false;
+    }
+  }
+
+  private async upgradeShortPreviewToFullYouTube(
+    track: Track,
+    playGen: number,
+    streamGen: number,
+  ): Promise<void> {
+    if (
+      this.playGeneration !== playGen ||
+      this.htmlStreamGen !== streamGen ||
+      this.ytUpgradeAttemptedGen === playGen ||
+      !this.isPlaying ||
+      document.hidden ||
+      isNativeApp()
+    ) {
+      return;
+    }
+    this.ytUpgradeAttemptedGen = playGen;
+    const idsPromise =
+      this.htmlStreamFallbackIds.length > 0
+        ? Promise.resolve(this.htmlStreamFallbackIds)
+        : this.resolveFullTrackIds(track);
+    const [ids, player] = await Promise.all([idsPromise, this.ensureYouTubePlayer()]);
+    if (
+      this.playGeneration !== playGen ||
+      this.htmlStreamGen !== streamGen ||
+      !this.isPlaying ||
+      !this.usingPreviewStream ||
+      this.htmlStreamTrack?.id !== track.id ||
+      document.hidden ||
+      !player ||
+      ids.length === 0
+    ) {
+      return;
+    }
+    const resumeSec = Math.max(0, Math.floor(this.htmlAudio?.currentTime || this.positionSec || 0));
+    this.ytResumeCandidates = ids;
+    const expectedDur = track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined;
+    this.ytBackgroundFallbackUrl = hasBackendServer()
+      ? buildTrackStreamUrl({
+          videoIds: ids,
+          title: track.title,
+          artist: track.artist,
+          durationSec: expectedDur,
+          mode: 'fallback',
+          fallbackUrl: track.previewUrl,
+        })
+      : track.previewUrl || '';
+    this.holdHtmlAudioSession();
+    if (!this.startYouTubePlayback(ids, player, resumeSec, playGen)) {
+      void this.playPreviewOrSynth(track, resumeSec, playGen);
     }
   }
 
