@@ -278,6 +278,7 @@ export default function App() {
   >([]);
   const [newReleasesFilter, setNewReleasesFilter] = useState<'all' | 'followed' | 'style'>('all');
   const [loadingNewReleases, setLoadingNewReleases] = useState(false);
+  const [remotePlaylistsById, setRemotePlaylistsById] = useState<Record<string, Playlist>>({});
   const [isSearching, setIsSearching] = useState(false);
   const [remoteSearch, setRemoteSearch] = useState<{
     query: string;
@@ -648,16 +649,16 @@ export default function App() {
       );
       const knownAlbums = Array.from(
         new Set([
+          ...matchingTracks.map((t) => t.album).filter(Boolean),
           ...(meta?.knownAlbums ?? []),
           ...(dyn?.albums?.map((a) => a.name) ?? []),
-          ...matchingTracks.map((t) => t.album).filter(Boolean),
         ]),
       ).slice(0, 12);
       const knownTracks = Array.from(
         new Set([
+          ...matchingTracks.map((t) => t.title).filter(Boolean),
           ...(meta?.knownTracks ?? []),
           ...(dyn?.tracks?.map((t) => t.title) ?? []),
-          ...matchingTracks.map((t) => t.title).filter(Boolean),
         ]),
       ).slice(0, 12);
       const genres = Array.from(
@@ -726,7 +727,7 @@ export default function App() {
     setLoadingNewReleases(true);
     fetchNewReleases(activeNewReleaseArtists, activeNewReleaseStyles, controller.signal)
       .then((items) => {
-        if (items.length > 0) {
+        if (!controller.signal.aborted) {
           setNewReleases(items);
         }
       })
@@ -916,8 +917,14 @@ export default function App() {
         setIsPlaying(false);
         showToast(msg);
       },
+      (action) => {
+        if (action === 'play') setIsPlaying(true);
+        else if (action === 'pause') setIsPlaying(false);
+        else if (action === 'next') handleNextTrack();
+        else if (action === 'prev') handlePrevTrack();
+      },
     );
-  }, [handleNextTrack, showToast]);
+  }, [handleNextTrack, handlePrevTrack, showToast]);
 
   const handleTogglePlay = useCallback(() => {
     if (!currentTrack) return;
@@ -1317,6 +1324,30 @@ export default function App() {
     [navigateTo, showToast, fbUser],
   );
 
+  const handleToggleFollowPlaylist = useCallback(
+    (pl: Playlist) => {
+      const exists = playlists.some((p) => p.id === pl.id);
+      if (exists) {
+        setPlaylists((prev) => prev.filter((p) => p.id !== pl.id));
+        setRemotePlaylistsById((prev) => ({ ...prev, [pl.id]: pl }));
+        showToast(`Dejaste de seguir "${pl.name}"`);
+        if (fbUser) void deletePlaylistFromFirestore(fbUser.uid, pl.id);
+      } else {
+        const savedPl: Playlist = { ...pl, source: 'local' };
+        setPlaylists((prev) => (prev.some((p) => p.id === savedPl.id) ? prev : [savedPl, ...prev]));
+        showToast(`"${pl.name}" añadida a Tu biblioteca`);
+        if (fbUser) {
+          void savePlaylistToFirestore(fbUser.uid, savedPl);
+          for (const tid of savedPl.trackIds.slice(0, 60)) {
+            const tr = tracksById[tid];
+            if (tr) void saveTrackToFirestore(fbUser.uid, tr, favoriteSet.has(tid));
+          }
+        }
+      }
+    },
+    [playlists, showToast, fbUser, tracksById, favoriteSet],
+  );
+
   const handleImportComplete = useCallback(
     async ({
       playlists: importedPlaylists,
@@ -1590,7 +1621,9 @@ export default function App() {
 
   const activePlaylist =
     currentView.type === 'playlist'
-      ? playlists.find((p) => p.id === currentView.playlistId) ?? null
+      ? playlists.find((p) => p.id === currentView.playlistId) ??
+        remotePlaylistsById[currentView.playlistId] ??
+        null
       : null;
 
   const activePlaylistTracks = useMemo(() => {
@@ -1913,22 +1946,44 @@ export default function App() {
           }));
           if (followedArtistsSet.has(resolvedArtist.name) || followedArtistsSet.has(artistName)) {
             const keyName = followedArtistsSet.has(artistName) ? artistName : resolvedArtist.name;
-            setFollowedArtistMeta((prev) => ({
-              ...prev,
-              [keyName]: {
-                artistId: resolvedId || prev[keyName]?.artistId,
-                coverUrl: resolvedArtist.coverUrl || prev[keyName]?.coverUrl,
-                genres: resolvedArtist.genres?.length ? resolvedArtist.genres : prev[keyName]?.genres,
-                knownAlbums:
-                  payload.albums.length > 0
-                    ? payload.albums.map((a) => a.name).slice(0, 12)
-                    : prev[keyName]?.knownAlbums,
-                knownTracks:
-                  payload.tracks.length > 0
-                    ? payload.tracks.map((t) => t.title).slice(0, 12)
-                    : prev[keyName]?.knownTracks,
-              },
-            }));
+            const localArtistTracks = Object.values(tracksById).filter(
+              (t) =>
+                t.artist.toLowerCase() === keyName.toLowerCase() &&
+                t.source !== 'radio' &&
+                t.source !== 'podcast',
+            );
+            const payloadTrackKeys = new Set(
+              payload.tracks.map((t) => t.title.toLowerCase().trim()),
+            );
+            const payloadAlbumKeys = new Set(
+              payload.albums.map((a) => a.name.toLowerCase().trim()),
+            );
+            const sharesCatalog =
+              Boolean(resolvedInputId) ||
+              localArtistTracks.length === 0 ||
+              localArtistTracks.some(
+                (t) =>
+                  payloadTrackKeys.has(t.title.toLowerCase().trim()) ||
+                  (t.album && payloadAlbumKeys.has(t.album.toLowerCase().trim())),
+              );
+            if (sharesCatalog) {
+              setFollowedArtistMeta((prev) => ({
+                ...prev,
+                [keyName]: {
+                  artistId: resolvedId || prev[keyName]?.artistId,
+                  coverUrl: resolvedArtist.coverUrl || prev[keyName]?.coverUrl,
+                  genres: resolvedArtist.genres?.length ? resolvedArtist.genres : prev[keyName]?.genres,
+                  knownAlbums:
+                    payload.albums.length > 0
+                      ? payload.albums.map((a) => a.name).slice(0, 12)
+                      : prev[keyName]?.knownAlbums,
+                  knownTracks:
+                    payload.tracks.length > 0
+                      ? payload.tracks.map((t) => t.title).slice(0, 12)
+                      : prev[keyName]?.knownTracks,
+                },
+              }));
+            }
           }
         }
       } catch {
@@ -2058,7 +2113,7 @@ export default function App() {
   };
 
   const openRemotePlaylist = async (plId: string, autoPlay = false) => {
-    const existing = playlists.find((p) => p.id === plId);
+    const existing = playlists.find((p) => p.id === plId) ?? remotePlaylistsById[plId];
     if (existing) {
       if (autoPlay) {
         const plTracks = existing.trackIds
@@ -2096,7 +2151,7 @@ export default function App() {
           trackIds: pl.tracks.map((t) => t.id),
           createdAtMs: Date.now(),
         };
-        setPlaylists((prev) => (prev.some((p) => p.id === newPl.id) ? prev : [newPl, ...prev]));
+        setRemotePlaylistsById((prev) => ({ ...prev, [newPl.id]: newPl }));
         if (autoPlay && pl.tracks[0]) {
           playTrackNow(pl.tracks[0], pl.tracks);
         } else {
@@ -3086,10 +3141,11 @@ export default function App() {
                 ) : (
                   <div className="flex gap-2.5 overflow-x-auto pb-2">
                     {newReleases
-                      .filter(
-                        (item) =>
-                          newReleasesFilter === 'all' || item.sourceType === newReleasesFilter,
-                      )
+                      .filter((item) => {
+                        const hasFollowed = newReleases.some((r) => r.sourceType === 'followed');
+                        const activeFilter = hasFollowed ? newReleasesFilter : 'all';
+                        return activeFilter === 'all' || item.sourceType === activeFilter;
+                      })
                       .map((item) => (
                         <div
                           key={`${item.id}-${item.artist}`}
@@ -3522,7 +3578,12 @@ export default function App() {
           )}
 
           {/* PLAYLIST VIEW */}
-          {currentView.type === 'playlist' && activePlaylist && (
+          {currentView.type === 'playlist' && activePlaylist && (() => {
+            const isInLibrary = playlists.some((p) => p.id === activePlaylist.id);
+            const isRemoteDiscoverable =
+              activePlaylist.id.startsWith('dz_pl_') ||
+              Boolean(remotePlaylistsById[activePlaylist.id]);
+            return (
             <div className="pb-10">
               <div className="bg-gradient-to-b from-[#2f3b44] via-[#1c2329]/70 to-[#121212] px-6 pt-8 pb-6 flex flex-col sm:flex-row sm:items-end gap-6">
                 <CoverImage
@@ -3554,7 +3615,7 @@ export default function App() {
 
               <div className="px-6 py-5 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
                       disabled={activePlaylistTracks.length === 0}
@@ -3577,23 +3638,41 @@ export default function App() {
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setPlaylistModal({ mode: 'edit', playlist: activePlaylist })}
-                      className="px-3.5 py-1.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-full flex items-center gap-1.5 transition-colors"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      <span>Editar</span>
-                    </button>
+                    {(isRemoteDiscoverable || !isInLibrary) && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFollowPlaylist(activePlaylist)}
+                        className={`px-5 py-1.5 text-xs font-bold rounded-full border transition-colors ${
+                          isInLibrary
+                            ? 'border-[#1ed760] text-[#1ed760] bg-[#1ed760]/10 hover:bg-[#1ed760]/20'
+                            : 'border-zinc-400 text-white hover:border-white hover:bg-white/10'
+                        }`}
+                      >
+                        {isInLibrary ? 'Siguiendo' : 'Seguir'}
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      onClick={() => handleDeletePlaylist(activePlaylist.id)}
-                      className="px-3.5 py-1.5 bg-white/10 hover:bg-rose-500/25 hover:text-rose-200 text-zinc-300 text-xs font-semibold rounded-full flex items-center gap-1.5 transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Eliminar</span>
-                    </button>
+                    {isInLibrary && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setPlaylistModal({ mode: 'edit', playlist: activePlaylist })}
+                          className="px-3.5 py-1.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold rounded-full flex items-center gap-1.5 transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Editar</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePlaylist(activePlaylist.id)}
+                          className="px-3.5 py-1.5 bg-white/10 hover:bg-rose-500/25 hover:text-rose-200 text-zinc-300 text-xs font-semibold rounded-full flex items-center gap-1.5 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Eliminar</span>
+                        </button>
+                      </>
+                    )}
                   </div>
 
                   <input
@@ -3617,8 +3696,10 @@ export default function App() {
                   onToggleFavorite={handleToggleFavorite}
                   onAddToQueue={handleAddToQueue}
                   onAddToPlaylist={handleAddToPlaylist}
-                  onRemoveFromPlaylist={(trackId) =>
-                    handleRemoveFromPlaylist(activePlaylist.id, trackId)
+                  onRemoveFromPlaylist={
+                    isInLibrary
+                      ? (trackId) => handleRemoveFromPlaylist(activePlaylist.id, trackId)
+                      : undefined
                   }
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
@@ -3626,7 +3707,8 @@ export default function App() {
                 />
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* ARTIST VIEW */}
           {currentView.type === 'artist' && (() => {
