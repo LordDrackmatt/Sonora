@@ -7,9 +7,9 @@
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   }
 
-  body {
+  html, body {
     font-family: var(--font-body);
-    background-color: #09090b;
+    background-color: #000000;
     color: #f4f4f5;
     overflow: hidden;
   }
