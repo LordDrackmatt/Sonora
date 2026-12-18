@@ -3972,11 +3972,14 @@ async function getSoundCloudClientIdServer(): Promise<string | null> {
   return null;
 }
 
+let serverYtBotBlockedUntil = 0;
+
 async function resolveYtDirectStreamForIds(
   videoIds: string[],
 ): Promise<ResolvedServerAudioStream | null> {
-  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
+  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 2);
   if (validIds.length === 0) return null;
+  if (Date.now() < serverYtBotBlockedUntil) return null;
 
   const cacheKey = validIds.join(',');
   const cached = serverYtStreamCache.get(cacheKey);
@@ -4021,67 +4024,75 @@ async function resolveYtDirectStreamForIds(
         gl: 'ES',
       },
     },
-    {
-      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; es_ES) gzip',
-      headers: { 'X-YouTube-Client-Name': '3', 'X-YouTube-Client-Version': '20.10.38' },
-      client: {
-        clientName: 'ANDROID',
-        clientVersion: '20.10.38',
-        androidSdkVersion: 34,
-        hl: 'es',
-        gl: 'ES',
-      },
-    },
   ];
 
-  for (const videoId of validIds) {
-    for (const cfg of clients) {
-      try {
-        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': cfg.ua,
-            ...(cfg.headers || {}),
-          },
-          body: JSON.stringify({
-            context: { client: cfg.client },
-            videoId,
-            contentCheckOk: true,
-            racyCheckOk: true,
-          }),
-          signal: AbortSignal.timeout(3200),
-        });
-        if (!resp.ok) continue;
-        const json = (await resp.json()) as {
-          playabilityStatus?: { status?: string };
-          streamingData?: {
-            adaptiveFormats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
-            formats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
-          };
+  const probeClient = async (
+    videoId: string,
+    cfg: InnertubeClientCfg,
+  ): Promise<{ stream: ResolvedServerAudioStream | null; botBlocked: boolean }> => {
+    try {
+      const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': cfg.ua,
+          ...(cfg.headers || {}),
+        },
+        body: JSON.stringify({
+          context: { client: cfg.client },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        signal: AbortSignal.timeout(1800),
+      });
+      if (!resp.ok) return { stream: null, botBlocked: false };
+      const json = (await resp.json()) as {
+        playabilityStatus?: { status?: string; reason?: string };
+        streamingData?: {
+          adaptiveFormats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
+          formats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
         };
-        if (json.playabilityStatus?.status !== 'OK') continue;
-        const adaptive = json.streamingData?.adaptiveFormats ?? [];
-        const audioMp4 = adaptive
-          .filter((f) => Boolean(f.url) && /^audio\/mp4/i.test(f.mimeType || ''))
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        const progressive = (json.streamingData?.formats ?? [])
-          .filter((f) => Boolean(f.url) && /mp4/i.test(f.mimeType || ''))
-          .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
-        const picked = audioMp4[0] ?? progressive[0];
-        if (picked?.url) {
-          const resolved: ResolvedServerAudioStream = {
+      };
+      if (json.playabilityStatus?.status !== 'OK') {
+        const botBlocked = json.playabilityStatus?.status === 'LOGIN_REQUIRED';
+        return { stream: null, botBlocked };
+      }
+      const adaptive = json.streamingData?.adaptiveFormats ?? [];
+      const audioMp4 = adaptive
+        .filter((f) => Boolean(f.url) && /^audio\/mp4/i.test(f.mimeType || ''))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const progressive = (json.streamingData?.formats ?? [])
+        .filter((f) => Boolean(f.url) && /mp4/i.test(f.mimeType || ''))
+        .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+      const picked = audioMp4[0] ?? progressive[0];
+      if (picked?.url) {
+        return {
+          stream: {
             url: picked.url,
             userAgent: cfg.ua,
             mimeType: (picked.mimeType || 'audio/mp4').split(';')[0].trim(),
             isFull: true,
-          };
-          serverYtStreamCache.set(cacheKey, { ts: Date.now(), stream: resolved });
-          return resolved;
-        }
-      } catch {
-        // Try next client
+          },
+          botBlocked: false,
+        };
       }
+    } catch {
+      // Ignore client timeout/network error
+    }
+    return { stream: null, botBlocked: false };
+  };
+
+  for (const videoId of validIds) {
+    const results = await Promise.all(clients.map((cfg) => probeClient(videoId, cfg)));
+    const hit = results.find((r) => Boolean(r.stream))?.stream ?? null;
+    if (hit) {
+      serverYtStreamCache.set(cacheKey, { ts: Date.now(), stream: hit });
+      return hit;
+    }
+    if (results.every((r) => r.botBlocked)) {
+      serverYtBotBlockedUntil = Date.now() + 3 * 60 * 1000;
+      break;
     }
   }
 
@@ -4089,8 +4100,137 @@ async function resolveYtDirectStreamForIds(
   return null;
 }
 
-const SC_UNWANTED_VARIANT_RE =
-  /\b(remix|bootleg|slowed|reverb|sped up|nightcore|mashup|cover|karaoke|instrumental|8d|tribute|parody|1 hour|loop|chipmunk|bass boosted)\b/i;
+const SC_VARIANT_KEYWORDS = [
+  'remix',
+  'bootleg',
+  'slowed',
+  'reverb',
+  'sped up',
+  'nightcore',
+  'mashup',
+  'megamix',
+  'mix',
+  'medley',
+  'popurri',
+  'cover',
+  'karaoke',
+  'instrumental',
+  '8d',
+  'tribute',
+  'parody',
+  '1 hour',
+  'loop',
+  'chipmunk',
+  'bass boosted',
+  'cumbia',
+  'salsa',
+  'bachata',
+  'merengue',
+  'banda',
+  'version',
+  'edit',
+  'remake',
+  'flip',
+  'type beat',
+  'acoustic',
+  'acustico',
+  'piano',
+  'guitarra',
+  'guitar',
+  'violin',
+  'live',
+  'en vivo',
+  'en directo',
+  'concert',
+  'concierto',
+  'lofi',
+  'lo fi',
+  'hardstyle',
+  'techno',
+  'house',
+];
+
+function hasUnwantedSoundCloudVariant(wantTitle: string, candidateTitle: string): boolean {
+  const wantNorm = normalizeMatchKey(wantTitle);
+  const candNorm = normalizeMatchKey(candidateTitle);
+  for (const kw of SC_VARIANT_KEYWORDS) {
+    const re = new RegExp(`\\b${kw}\\b`, 'i');
+    if (re.test(candNorm) && !re.test(wantNorm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SC_STOP_TOKENS = new Set([
+  'vol',
+  'volumen',
+  'no',
+  'num',
+  'pt',
+  'part',
+  'parte',
+  'the',
+  'la',
+  'el',
+  'los',
+  'las',
+  'de',
+  'del',
+  'en',
+  'y',
+  'and',
+  'feat',
+  'ft',
+  'con',
+  'with',
+  'oficial',
+  'official',
+  'audio',
+  'video',
+]);
+
+function matchesSoundCloudTitle(
+  wantCleanTitle: string,
+  itemRawTitle: string,
+  hasExpectedDuration: boolean,
+): { matched: boolean; exact: boolean } {
+  const wantNorm = normalizeMatchKey(wantCleanTitle);
+  const itemNorm = normalizeMatchKey(cleanLyricsTrackTitle(itemRawTitle) || itemRawTitle);
+  if (!wantNorm || !itemNorm) return { matched: false, exact: false };
+  if (itemNorm === wantNorm) return { matched: true, exact: true };
+
+  // Reject megamixes / multi-song compilations with overly long titles
+  if (itemNorm.length > wantNorm.length * 2.4 + 24 && !hasExpectedDuration) {
+    return { matched: false, exact: false };
+  }
+
+  const wantTokens = wantNorm
+    .split(/\s+/)
+    .filter((t) => t.length > 0 && !SC_STOP_TOKENS.has(t));
+  const itemTokenSet = new Set(itemNorm.split(/\s+/));
+
+  // Any explicit numeric index (e.g. "53" in "BZRP #53") must match
+  const wantNums = wantTokens.filter((t) => /^\d+$/.test(t));
+  if (wantNums.some((n) => !itemTokenSet.has(n))) {
+    return { matched: false, exact: false };
+  }
+
+  if (
+    wantNorm.length >= 3 &&
+    itemNorm.length <= wantNorm.length * 2.2 + 20 &&
+    itemNorm.includes(wantNorm)
+  ) {
+    return { matched: true, exact: false };
+  }
+
+  const coreTokens = wantTokens.filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  if (coreTokens.length >= 2 && coreTokens.every((t) => itemTokenSet.has(t))) {
+    return { matched: true, exact: false };
+  }
+
+  return { matched: false, exact: false };
+}
 
 async function assembleSoundCloudHlsBuffer(
   m3u8Url: string,
@@ -4107,38 +4247,8 @@ async function assembleSoundCloudHlsBuffer(
 
   const task = (async (): Promise<{ buf: Buffer; mimeType: string } | null> => {
     const isMp4 = /mp4/i.test(mimeType);
-    if (isMp4) {
-      const tmpOut = path.join(
-        os.tmpdir(),
-        `sonora_sc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`,
-      );
-      try {
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            'ffmpeg',
-            ['-y', '-loglevel', 'error', '-i', m3u8Url, '-c', 'copy', '-movflags', '+faststart', tmpOut],
-            { timeout: 14000 },
-            (err) => (err ? reject(err) : resolve()),
-          );
-        });
-        const buf = await fs.readFile(tmpOut);
-        if (buf.length > 200000) {
-          if (serverAssembledAudioCache.size >= 16) {
-            const oldestKey = serverAssembledAudioCache.keys().next().value;
-            if (oldestKey) serverAssembledAudioCache.delete(oldestKey);
-          }
-          serverAssembledAudioCache.set(cacheKey, { ts: Date.now(), buf, mimeType: 'audio/mp4' });
-          return { buf, mimeType: 'audio/mp4' };
-        }
-      } catch {
-        // Fall through to pure Node HLS segment concatenation
-      } finally {
-        await fs.unlink(tmpOut).catch(() => undefined);
-      }
-    }
-
     try {
-      const m3uText = await fetch(m3u8Url, { signal: AbortSignal.timeout(4000) }).then((r) =>
+      const m3uText = await fetch(m3u8Url, { signal: AbortSignal.timeout(3500) }).then((r) =>
         r.ok ? r.text() : '',
       );
       if (!m3uText) return null;
@@ -4151,14 +4261,15 @@ async function assembleSoundCloudHlsBuffer(
       const segUris = lines.filter((l) => !l.startsWith('#'));
       if (segUris.length === 0) return null;
 
+      // Parallel fetch in batches of 16 cuts ~3s sequential HLS fetch down to ~300ms
       const urls = mapUri ? [mapUri, ...segUris] : segUris;
       const chunks: Buffer[] = new Array(urls.length);
-      for (let i = 0; i < urls.length; i += 6) {
-        const slice = urls.slice(i, i + 6);
+      for (let i = 0; i < urls.length; i += 16) {
+        const slice = urls.slice(i, i + 16);
         const fetched = await Promise.all(
           slice.map(async (u) => {
             const resp = await fetch(new URL(u, m3u8Url).toString(), {
-              signal: AbortSignal.timeout(5000),
+              signal: AbortSignal.timeout(4500),
             });
             if (!resp.ok) throw new Error('seg fetch failed');
             return Buffer.from(await resp.arrayBuffer());
@@ -4168,15 +4279,44 @@ async function assembleSoundCloudHlsBuffer(
           chunks[i + j] = fetched[j];
         }
       }
-      const buf = Buffer.concat(chunks);
-      if (buf.length < 200000) return null;
+      const rawBuf = Buffer.concat(chunks);
+      if (rawBuf.length < 180000) return null;
+
+      let finalBuf = rawBuf;
       const finalMime = isMp4 ? 'audio/mp4' : 'audio/mpeg';
-      if (serverAssembledAudioCache.size >= 16) {
+
+      if (isMp4) {
+        const randTag = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const tmpIn = path.join(os.tmpdir(), `sonora_in_${randTag}.mp4`);
+        const tmpOut = path.join(os.tmpdir(), `sonora_out_${randTag}.mp4`);
+        try {
+          await fs.writeFile(tmpIn, rawBuf);
+          await new Promise<void>((resolve, reject) => {
+            execFile(
+              'ffmpeg',
+              ['-y', '-loglevel', 'error', '-i', tmpIn, '-c', 'copy', '-movflags', '+faststart', tmpOut],
+              { timeout: 6000 },
+              (err) => (err ? reject(err) : resolve()),
+            );
+          });
+          const muxed = await fs.readFile(tmpOut);
+          if (muxed.length > 180000) {
+            finalBuf = muxed;
+          }
+        } catch {
+          // Keep rawBuf if local ffmpeg fails
+        } finally {
+          await fs.unlink(tmpIn).catch(() => undefined);
+          await fs.unlink(tmpOut).catch(() => undefined);
+        }
+      }
+
+      if (serverAssembledAudioCache.size >= 24) {
         const oldestKey = serverAssembledAudioCache.keys().next().value;
         if (oldestKey) serverAssembledAudioCache.delete(oldestKey);
       }
-      serverAssembledAudioCache.set(cacheKey, { ts: Date.now(), buf, mimeType: finalMime });
-      return { buf, mimeType: finalMime };
+      serverAssembledAudioCache.set(cacheKey, { ts: Date.now(), buf: finalBuf, mimeType: finalMime });
+      return { buf: finalBuf, mimeType: finalMime };
     } catch {
       return null;
     }
@@ -4247,14 +4387,12 @@ async function resolveSoundCloudProgressiveFull(
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
-  const wantTitleNorm = normalizeMatchKey(cleanTitle);
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
-  const wantVariant = SC_UNWANTED_VARIANT_RE.test(title);
 
   try {
     const sr = await fetch(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=18&client_id=${encodeURIComponent(clientId)}`,
-      { signal: AbortSignal.timeout(3200) },
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(clientId)}`,
+      { signal: AbortSignal.timeout(3000) },
     );
     if (!sr.ok) return null;
     const data = (await sr.json()) as {
@@ -4279,21 +4417,25 @@ async function resolveSoundCloudProgressiveFull(
     }> = [];
 
     for (const item of data.collection ?? []) {
-      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000 || (item.duration || 0) > 540000) {
+      const durMs = item.duration || 0;
+      if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) {
         continue;
       }
-      if (!wantVariant && SC_UNWANTED_VARIANT_RE.test(item.title)) {
+      if (!expectedDurationSec && durMs > 460000) continue;
+      if (hasUnwantedSoundCloudVariant(title, item.title)) {
         continue;
       }
+
+      const titleMatch = matchesSoundCloudTitle(
+        cleanTitle,
+        item.title,
+        Boolean(expectedDurationSec && expectedDurationSec > 60),
+      );
+      if (!titleMatch.matched) continue;
+
       const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
       const itemUserNorm = normalizeMatchKey(item.user?.username || '');
       const itemPubNorm = normalizeMatchKey(item.publisher_metadata?.artist || '');
-      const titleMatches =
-        itemTitleNorm === wantTitleNorm ||
-        (wantTitleNorm.length >= 3 &&
-          (itemTitleNorm.includes(wantTitleNorm) || wantTitleNorm.includes(itemTitleNorm)));
-      if (!titleMatches) continue;
-
       const artistMatches =
         !wantArtistNorm ||
         itemUserNorm.includes(wantArtistNorm) ||
@@ -4302,8 +4444,8 @@ async function resolveSoundCloudProgressiveFull(
       if (!artistMatches) continue;
 
       if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
-        if (diff > 28) continue;
+        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
+        if (diff > 32) continue;
       }
 
       const trans = item.media?.transcodings ?? [];
@@ -4324,12 +4466,12 @@ async function resolveSoundCloudProgressiveFull(
       if (!picked?.url) continue;
 
       let score = 0;
-      if (itemTitleNorm === wantTitleNorm) score += 20;
+      if (titleMatch.exact) score += 20;
       if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
       if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
       if (picked.format?.protocol === 'progressive') score += 8;
       if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
         score += Math.max(0, 15 - diff);
       }
 
@@ -4348,7 +4490,7 @@ async function resolveSoundCloudProgressiveFull(
     for (const cand of candidates.slice(0, 3)) {
       const uResp = await fetch(
         `${cand.transcoding.url}?client_id=${encodeURIComponent(clientId)}`,
-        { signal: AbortSignal.timeout(2500) },
+        { signal: AbortSignal.timeout(2200) },
       );
       if (!uResp.ok) continue;
       const uJson = (await uResp.json()) as { url?: string };
@@ -4357,7 +4499,7 @@ async function resolveSoundCloudProgressiveFull(
       if (cand.transcoding.protocol === 'progressive') {
         const probe = await fetch(uJson.url, {
           headers: { Range: 'bytes=0-1' },
-          signal: AbortSignal.timeout(2500),
+          signal: AbortSignal.timeout(2000),
         });
         const cr = probe.headers.get('content-range') || '';
         const totalBytes = Number(cr.split('/')[1] || probe.headers.get('content-length') || '0');
@@ -4392,19 +4534,19 @@ async function resolveServerFullTrackStream(
   artist: string,
   durationSec?: number,
 ): Promise<ResolvedServerAudioStream | null> {
-  const ytStream = await resolveYtDirectStreamForIds(videoIds);
-  if (ytStream) return ytStream;
-
   const scKey = `sc::${normalizeMatchKey(title)}::${normalizeArtistKey(artist)}`;
   const cachedSc = serverYtStreamCache.get(scKey);
-  if (cachedSc) {
-    const ttl = cachedSc.stream ? 25 * 60 * 1000 : 5 * 60 * 1000;
-    if (Date.now() - cachedSc.ts < ttl) return cachedSc.stream;
-  }
+  const scPromise =
+    cachedSc && Date.now() - cachedSc.ts < (cachedSc.stream ? 25 * 60 * 1000 : 5 * 60 * 1000)
+      ? Promise.resolve(cachedSc.stream)
+      : resolveSoundCloudProgressiveFull(title, artist, durationSec).then((scStream) => {
+          serverYtStreamCache.set(scKey, { ts: Date.now(), stream: scStream });
+          return scStream;
+        });
 
-  const scStream = await resolveSoundCloudProgressiveFull(title, artist, durationSec);
-  serverYtStreamCache.set(scKey, { ts: Date.now(), stream: scStream });
-  return scStream;
+  const ytPromise = resolveYtDirectStreamForIds(videoIds);
+  const [ytStream, scStream] = await Promise.all([ytPromise, scPromise]);
+  return ytStream ?? scStream ?? null;
 }
 
 async function resolveServerFallbackAudio(
@@ -4642,31 +4784,41 @@ app.all('/api/catalog/track-stream', async (req, res) => {
   req.on('close', () => controller.abort());
 
   try {
-    if (videoIds.length === 0 && mode !== 'fallback' && title) {
+    let effectiveDurationSec = durationSec;
+    if (videoIds.length === 0 && mode !== 'fallback' && title && Date.now() >= serverYtBotBlockedUntil) {
       const searched = await searchFullTrackIdsServer(title, artist, durationSec || 0).catch(() => ({
         videoIds: [] as string[],
+        durationSec: undefined as number | undefined,
       }));
       if (searched.videoIds.length > 0) {
         videoIds = searched.videoIds;
+      }
+      if (!effectiveDurationSec && searched.durationSec) {
+        effectiveDurationSec = searched.durationSec;
       }
     }
 
     let resolved: ResolvedServerAudioStream | null = null;
     if (mode === 'full') {
-      resolved = await resolveServerFullTrackStream(videoIds, title, artist, durationSec);
+      resolved = await resolveServerFullTrackStream(videoIds, title, artist, effectiveDurationSec);
     } else if (mode === 'fallback') {
       resolved =
         (await resolveServerFallbackAudio(title, artist, explicitFallbackUrl)) ??
-        (await resolveServerFullTrackStream(videoIds, title, artist, durationSec));
+        (await resolveServerFullTrackStream(videoIds, title, artist, effectiveDurationSec));
     } else {
-      resolved =
-        (await resolveServerFullTrackStream(videoIds, title, artist, durationSec)) ??
-        (await resolveServerFallbackAudio(title, artist, explicitFallbackUrl));
+      const [fullRes, fbRes] = await Promise.all([
+        resolveServerFullTrackStream(videoIds, title, artist, effectiveDurationSec),
+        title || explicitFallbackUrl
+          ? resolveServerFallbackAudio(title, artist, explicitFallbackUrl)
+          : Promise.resolve(null),
+      ]);
+      resolved = fullRes ?? fbRes;
     }
 
     if (!resolved?.url) {
       if (mode === 'auto' && title) {
         const synthBuf = buildServerSynthWavBuffer(title, artist);
+        res.setHeader('X-Sonora-Stream-Mode', 'synth');
         sendBufferedAudioWithRange(req, res, synthBuf, 'audio/wav');
         return;
       }
@@ -4677,6 +4829,7 @@ app.all('/api/catalog/track-stream', async (req, res) => {
     if (resolved.isHls) {
       const assembled = await assembleSoundCloudHlsBuffer(resolved.url, resolved.mimeType);
       if (assembled) {
+        res.setHeader('X-Sonora-Stream-Mode', 'full');
         sendBufferedAudioWithRange(req, res, assembled.buf, assembled.mimeType);
         return;
       }
@@ -4686,6 +4839,7 @@ app.all('/api/catalog/track-stream', async (req, res) => {
           resolved = fb;
         } else if (title) {
           const synthBuf = buildServerSynthWavBuffer(title, artist);
+          res.setHeader('X-Sonora-Stream-Mode', 'synth');
           sendBufferedAudioWithRange(req, res, synthBuf, 'audio/wav');
           return;
         } else {
@@ -4697,6 +4851,8 @@ app.all('/api/catalog/track-stream', async (req, res) => {
         return;
       }
     }
+
+    res.setHeader('X-Sonora-Stream-Mode', resolved.isFull ? 'full' : 'fallback');
 
     const fetchUpstream = async (stream: ResolvedServerAudioStream): Promise<Response | null> => {
       let targetUrl = await assertSafePublicAudioUrl(stream.url);
