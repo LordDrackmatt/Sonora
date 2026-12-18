@@ -1028,13 +1028,19 @@ export default function App() {
     };
 
     const artUrl = resolveArtworkUrl(currentTrack.coverUrl);
+    const resolveArtworkType = (url: string) => {
+      const clean = url.toLowerCase().split('?')[0];
+      if (clean.endsWith('.png')) return 'image/png';
+      if (clean.endsWith('.webp')) return 'image/webp';
+      return 'image/jpeg';
+    };
     if (typeof MediaMetadata !== 'undefined') {
       ms.metadata = new MediaMetadata({
         title: currentTrack.title,
         artist: currentTrack.artist,
         album: currentTrack.album || 'Sonora',
         artwork: [
-          { src: artUrl, sizes: '512x512', type: 'image/jpeg' },
+          { src: artUrl, sizes: '512x512', type: resolveArtworkType(artUrl) },
           { src: `${window.location.origin}/pwa-192x192.png`, sizes: '192x192', type: 'image/png' },
         ],
       });
