@@ -1,8 +1,10 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
@@ -3910,12 +3912,21 @@ interface ResolvedServerAudioStream {
   userAgent: string;
   mimeType: string;
   isFull: boolean;
+  isHls?: boolean;
 }
 
 const serverYtStreamCache = new Map<string, { ts: number; stream: ResolvedServerAudioStream | null }>();
 const serverFallbackAudioCache = new Map<
   string,
   { ts: number; stream: ResolvedServerAudioStream | null }
+>();
+const serverAssembledAudioCache = new Map<
+  string,
+  { ts: number; buf: Buffer; mimeType: string }
+>();
+const inflightAssembledAudio = new Map<
+  string,
+  Promise<{ buf: Buffer; mimeType: string } | null>
 >();
 let cachedScClientId: { ts: number; id: string | null } | null = null;
 
@@ -4068,6 +4079,151 @@ async function resolveYtDirectStreamForIds(
   return null;
 }
 
+const SC_UNWANTED_VARIANT_RE =
+  /\b(remix|bootleg|slowed|reverb|sped up|nightcore|mashup|cover|karaoke|instrumental|8d|tribute|parody|1 hour|loop|chipmunk|bass boosted)\b/i;
+
+async function assembleSoundCloudHlsBuffer(
+  m3u8Url: string,
+  mimeType: string,
+): Promise<{ buf: Buffer; mimeType: string } | null> {
+  const cacheKey = m3u8Url;
+  const cached = serverAssembledAudioCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 25 * 60 * 1000) {
+    return { buf: cached.buf, mimeType: cached.mimeType };
+  }
+
+  const inflight = inflightAssembledAudio.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<{ buf: Buffer; mimeType: string } | null> => {
+    const isMp4 = /mp4/i.test(mimeType);
+    if (isMp4) {
+      const tmpOut = path.join(
+        os.tmpdir(),
+        `sonora_sc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`,
+      );
+      try {
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            'ffmpeg',
+            ['-y', '-loglevel', 'error', '-i', m3u8Url, '-c', 'copy', '-movflags', '+faststart', tmpOut],
+            { timeout: 14000 },
+            (err) => (err ? reject(err) : resolve()),
+          );
+        });
+        const buf = await fs.readFile(tmpOut);
+        if (buf.length > 200000) {
+          if (serverAssembledAudioCache.size >= 16) {
+            const oldestKey = serverAssembledAudioCache.keys().next().value;
+            if (oldestKey) serverAssembledAudioCache.delete(oldestKey);
+          }
+          serverAssembledAudioCache.set(cacheKey, { ts: Date.now(), buf, mimeType: 'audio/mp4' });
+          return { buf, mimeType: 'audio/mp4' };
+        }
+      } catch {
+        // Fall through to pure Node HLS segment concatenation
+      } finally {
+        await fs.unlink(tmpOut).catch(() => undefined);
+      }
+    }
+
+    try {
+      const m3uText = await fetch(m3u8Url, { signal: AbortSignal.timeout(4000) }).then((r) =>
+        r.ok ? r.text() : '',
+      );
+      if (!m3uText) return null;
+      const lines = m3uText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const mapLine = lines.find((l) => l.startsWith('#EXT-X-MAP:'));
+      const mapUri = mapLine?.match(/URI="([^"]+)"/)?.[1];
+      const segUris = lines.filter((l) => !l.startsWith('#'));
+      if (segUris.length === 0) return null;
+
+      const urls = mapUri ? [mapUri, ...segUris] : segUris;
+      const chunks: Buffer[] = new Array(urls.length);
+      for (let i = 0; i < urls.length; i += 6) {
+        const slice = urls.slice(i, i + 6);
+        const fetched = await Promise.all(
+          slice.map(async (u) => {
+            const resp = await fetch(new URL(u, m3u8Url).toString(), {
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!resp.ok) throw new Error('seg fetch failed');
+            return Buffer.from(await resp.arrayBuffer());
+          }),
+        );
+        for (let j = 0; j < fetched.length; j += 1) {
+          chunks[i + j] = fetched[j];
+        }
+      }
+      const buf = Buffer.concat(chunks);
+      if (buf.length < 200000) return null;
+      const finalMime = isMp4 ? 'audio/mp4' : 'audio/mpeg';
+      if (serverAssembledAudioCache.size >= 16) {
+        const oldestKey = serverAssembledAudioCache.keys().next().value;
+        if (oldestKey) serverAssembledAudioCache.delete(oldestKey);
+      }
+      serverAssembledAudioCache.set(cacheKey, { ts: Date.now(), buf, mimeType: finalMime });
+      return { buf, mimeType: finalMime };
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    inflightAssembledAudio.delete(cacheKey);
+  });
+
+  inflightAssembledAudio.set(cacheKey, task);
+  return task;
+}
+
+function sendBufferedAudioWithRange(
+  req: express.Request,
+  res: express.Response,
+  buf: Buffer,
+  mimeType: string,
+): void {
+  const total = buf.length;
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store');
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  if (rangeHeader) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+    if (m) {
+      let start = m[1] ? Number(m[1]) : 0;
+      let end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (!m[1] && m[2]) {
+        const suffixLen = Number(m[2]);
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      }
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < total) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        res.end(buf.subarray(start, end + 1));
+        return;
+      }
+    }
+    res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Length', String(total));
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(buf);
+}
+
 async function resolveSoundCloudProgressiveFull(
   title: string,
   artist: string,
@@ -4083,11 +4239,12 @@ async function resolveSoundCloudProgressiveFull(
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
   const wantTitleNorm = normalizeMatchKey(cleanTitle);
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const wantVariant = SC_UNWANTED_VARIANT_RE.test(title);
 
   try {
     const sr = await fetch(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=6&client_id=${encodeURIComponent(clientId)}`,
-      { signal: AbortSignal.timeout(3000) },
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=18&client_id=${encodeURIComponent(clientId)}`,
+      { signal: AbortSignal.timeout(3200) },
     );
     if (!sr.ok) return null;
     const data = (await sr.json()) as {
@@ -4096,6 +4253,7 @@ async function resolveSoundCloudProgressiveFull(
         duration?: number;
         policy?: string;
         user?: { username?: string };
+        publisher_metadata?: { artist?: string };
         media?: {
           transcodings?: Array<{
             url?: string;
@@ -4104,54 +4262,111 @@ async function resolveSoundCloudProgressiveFull(
         };
       }>;
     };
+
+    const candidates: Array<{
+      score: number;
+      transcoding: { url: string; protocol: string; mimeType: string };
+    }> = [];
+
     for (const item of data.collection ?? []) {
-      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000) continue;
+      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000 || (item.duration || 0) > 540000) {
+        continue;
+      }
+      if (!wantVariant && SC_UNWANTED_VARIANT_RE.test(item.title)) {
+        continue;
+      }
       const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
       const itemUserNorm = normalizeMatchKey(item.user?.username || '');
+      const itemPubNorm = normalizeMatchKey(item.publisher_metadata?.artist || '');
       const titleMatches =
         itemTitleNorm === wantTitleNorm ||
         (wantTitleNorm.length >= 3 &&
           (itemTitleNorm.includes(wantTitleNorm) || wantTitleNorm.includes(itemTitleNorm)));
       if (!titleMatches) continue;
-      if (
-        wantArtistNorm &&
-        !itemUserNorm.includes(wantArtistNorm) &&
-        !itemTitleNorm.includes(wantArtistNorm)
-      ) {
-        continue;
-      }
+
+      const artistMatches =
+        !wantArtistNorm ||
+        itemUserNorm.includes(wantArtistNorm) ||
+        itemPubNorm.includes(wantArtistNorm) ||
+        itemTitleNorm.includes(wantArtistNorm);
+      if (!artistMatches) continue;
+
       if (expectedDurationSec && expectedDurationSec > 60) {
         const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
-        if (diff > 35) continue;
+        if (diff > 28) continue;
       }
-      const prog = (item.media?.transcodings ?? []).find(
+
+      const trans = item.media?.transcodings ?? [];
+      const prog = trans.find(
         (t) =>
           t.url &&
           t.format?.protocol === 'progressive' &&
           /mpeg|mp4/i.test(t.format?.mime_type || ''),
       );
-      if (!prog?.url) continue;
+      const hls = trans.find(
+        (t) =>
+          t.url &&
+          t.format?.protocol === 'hls' &&
+          !/encrypted/i.test(t.format?.mime_type || '') &&
+          (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
+      );
+      const picked = prog ?? hls;
+      if (!picked?.url) continue;
+
+      let score = 0;
+      if (itemTitleNorm === wantTitleNorm) score += 20;
+      if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
+      if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
+      if (picked.format?.protocol === 'progressive') score += 8;
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        score += Math.max(0, 15 - diff);
+      }
+
+      candidates.push({
+        score,
+        transcoding: {
+          url: picked.url,
+          protocol: picked.format?.protocol || 'hls',
+          mimeType: (picked.format?.mime_type || 'audio/mp4').split(';')[0].trim(),
+        },
+      });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    for (const cand of candidates.slice(0, 3)) {
       const uResp = await fetch(
-        `${prog.url}?client_id=${encodeURIComponent(clientId)}`,
+        `${cand.transcoding.url}?client_id=${encodeURIComponent(clientId)}`,
         { signal: AbortSignal.timeout(2500) },
       );
       if (!uResp.ok) continue;
       const uJson = (await uResp.json()) as { url?: string };
       if (!uJson.url) continue;
-      // Confirm it is genuinely a full-length audio file (> 700 KB) and not a 30s snippet
-      const probe = await fetch(uJson.url, {
-        headers: { Range: 'bytes=0-1' },
-        signal: AbortSignal.timeout(2500),
-      });
-      const cr = probe.headers.get('content-range') || '';
-      const totalBytes = Number(cr.split('/')[1] || probe.headers.get('content-length') || '0');
-      await probe.body?.cancel().catch(() => undefined);
-      if (totalBytes > 700000) {
+
+      if (cand.transcoding.protocol === 'progressive') {
+        const probe = await fetch(uJson.url, {
+          headers: { Range: 'bytes=0-1' },
+          signal: AbortSignal.timeout(2500),
+        });
+        const cr = probe.headers.get('content-range') || '';
+        const totalBytes = Number(cr.split('/')[1] || probe.headers.get('content-length') || '0');
+        await probe.body?.cancel().catch(() => undefined);
+        if (totalBytes > 700000) {
+          return {
+            url: uJson.url,
+            userAgent: 'Sonora/1.1',
+            mimeType: cand.transcoding.mimeType,
+            isFull: true,
+          };
+        }
+      } else {
         return {
           url: uJson.url,
           userAgent: 'Sonora/1.1',
-          mimeType: (prog.format?.mime_type || 'audio/mpeg').split(';')[0].trim(),
+          mimeType: cand.transcoding.mimeType.includes('mpegurl') ? 'audio/mpeg' : cand.transcoding.mimeType,
           isFull: true,
+          isHls: true,
         };
       }
     }
@@ -4277,12 +4492,14 @@ async function resolveServerFallbackAudio(
   return null;
 }
 
-app.get('/api/catalog/prefetch-stream', async (req, res) => {
+const handleResolveOrPrefetchStream: express.RequestHandler = async (req, res) => {
   const idsRaw = typeof req.query['ids'] === 'string' ? req.query['ids'].trim() : '';
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
   const artist =
     typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
   const durationSec = Number(req.query['durationSec'] || 0) || undefined;
+  const fallbackUrl =
+    typeof req.query['fallbackUrl'] === 'string' ? req.query['fallbackUrl'].trim().slice(0, 800) : '';
   const videoIds = idsRaw
     .split(',')
     .map((s) => s.trim())
@@ -4292,16 +4509,27 @@ app.get('/api/catalog/prefetch-stream', async (req, res) => {
   try {
     const [fullStream, fallbackStream] = await Promise.all([
       resolveServerFullTrackStream(videoIds, title, artist, durationSec),
-      title ? resolveServerFallbackAudio(title, artist) : Promise.resolve(null),
+      title || fallbackUrl
+        ? resolveServerFallbackAudio(title, artist, fallbackUrl)
+        : Promise.resolve(null),
     ]);
+    if (fullStream?.isHls && fullStream.url) {
+      void assembleSoundCloudHlsBuffer(fullStream.url, fullStream.mimeType);
+    }
+    const hasFull = Boolean(fullStream);
+    const hasFallback = Boolean(fallbackStream);
     res.json({
-      hasFull: Boolean(fullStream),
-      hasFallback: Boolean(fallbackStream),
+      hasFull,
+      hasFallback,
+      streamMode: hasFull ? 'full' : hasFallback ? 'fallback' : 'none',
     });
   } catch {
-    res.json({ hasFull: false, hasFallback: false });
+    res.json({ hasFull: false, hasFallback: false, streamMode: 'none' });
   }
-});
+};
+
+app.get('/api/catalog/prefetch-stream', handleResolveOrPrefetchStream);
+app.get('/api/catalog/resolve-stream', handleResolveOrPrefetchStream);
 
 app.all('/api/catalog/track-stream', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -4344,6 +4572,26 @@ app.all('/api/catalog/track-stream', async (req, res) => {
     if (!resolved?.url) {
       res.status(404).json({ error: 'Stream directo no disponible' });
       return;
+    }
+
+    if (resolved.isHls) {
+      const assembled = await assembleSoundCloudHlsBuffer(resolved.url, resolved.mimeType);
+      if (assembled) {
+        sendBufferedAudioWithRange(req, res, assembled.buf, assembled.mimeType);
+        return;
+      }
+      if (mode === 'auto') {
+        const fb = await resolveServerFallbackAudio(title, artist, explicitFallbackUrl);
+        if (fb?.url) {
+          resolved = fb;
+        } else {
+          res.status(404).json({ error: 'Stream directo no disponible' });
+          return;
+        }
+      } else {
+        res.status(404).json({ error: 'Stream directo no disponible' });
+        return;
+      }
     }
 
     const fetchUpstream = async (stream: ResolvedServerAudioStream): Promise<Response | null> => {
@@ -4391,7 +4639,7 @@ app.all('/api/catalog/track-stream', async (req, res) => {
         mode === 'full'
           ? await resolveServerFullTrackStream(videoIds, title, artist, durationSec)
           : await resolveServerFallbackAudio(title, artist, explicitFallbackUrl);
-      upstream = resolved?.url ? await fetchUpstream(resolved) : null;
+      upstream = resolved?.url && !resolved.isHls ? await fetchUpstream(resolved) : null;
     }
 
     if (!upstream || (!upstream.ok && upstream.status !== 206) || !upstream.body) {
