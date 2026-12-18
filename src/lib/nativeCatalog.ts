@@ -1904,8 +1904,129 @@ const nativeScCandidatesCache = new Map<
   string,
   { ts: number; candidates: NativeAudioCandidate[] }
 >();
-const NATIVE_SC_UNWANTED_RE =
-  /\b(remix|bootleg|slowed|reverb|sped up|nightcore|mashup|cover|karaoke|instrumental|8d|tribute|parody|1 hour|loop|chipmunk|bass boosted)\b/i;
+const NATIVE_SC_VARIANT_KEYWORDS = [
+  'remix',
+  'bootleg',
+  'slowed',
+  'reverb',
+  'sped up',
+  'nightcore',
+  'mashup',
+  'megamix',
+  'mix',
+  'medley',
+  'popurri',
+  'cover',
+  'karaoke',
+  'instrumental',
+  '8d',
+  'tribute',
+  'parody',
+  '1 hour',
+  'loop',
+  'chipmunk',
+  'bass boosted',
+  'cumbia',
+  'salsa',
+  'bachata',
+  'merengue',
+  'banda',
+  'version',
+  'edit',
+  'remake',
+  'flip',
+  'type beat',
+  'acoustic',
+  'acustico',
+  'piano',
+  'guitarra',
+  'guitar',
+  'violin',
+  'live',
+  'en vivo',
+  'en directo',
+  'concert',
+  'concierto',
+  'lofi',
+  'lo fi',
+  'hardstyle',
+  'techno',
+  'house',
+];
+
+function hasUnwantedNativeScVariant(wantTitle: string, candidateTitle: string): boolean {
+  const wantNorm = normalizeMatchKey(wantTitle);
+  const candNorm = normalizeMatchKey(candidateTitle);
+  for (const kw of NATIVE_SC_VARIANT_KEYWORDS) {
+    const re = new RegExp(`\\b${kw}\\b`, 'i');
+    if (re.test(candNorm) && !re.test(wantNorm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const NATIVE_SC_STOP_TOKENS = new Set([
+  'vol',
+  'volumen',
+  'no',
+  'num',
+  'pt',
+  'part',
+  'parte',
+  'the',
+  'la',
+  'el',
+  'los',
+  'las',
+  'de',
+  'del',
+  'en',
+  'y',
+  'and',
+  'feat',
+  'ft',
+  'con',
+  'with',
+  'oficial',
+  'official',
+  'audio',
+  'video',
+]);
+
+function matchesNativeSoundCloudTitle(
+  wantCleanTitle: string,
+  itemRawTitle: string,
+  hasExpectedDuration: boolean,
+): { matched: boolean; exact: boolean } {
+  const wantNorm = normalizeMatchKey(wantCleanTitle);
+  const itemNorm = normalizeMatchKey(cleanLyricsTrackTitle(itemRawTitle) || itemRawTitle);
+  if (!wantNorm || !itemNorm) return { matched: false, exact: false };
+  if (itemNorm === wantNorm) return { matched: true, exact: true };
+  if (itemNorm.length > wantNorm.length * 2.4 + 24 && !hasExpectedDuration) {
+    return { matched: false, exact: false };
+  }
+  const wantTokens = wantNorm
+    .split(/\s+/)
+    .filter((t) => t.length > 0 && !NATIVE_SC_STOP_TOKENS.has(t));
+  const itemTokenSet = new Set(itemNorm.split(/\s+/));
+  const wantNums = wantTokens.filter((t) => /^\d+$/.test(t));
+  if (wantNums.some((n) => !itemTokenSet.has(n))) {
+    return { matched: false, exact: false };
+  }
+  if (
+    wantNorm.length >= 3 &&
+    itemNorm.length <= wantNorm.length * 2.2 + 20 &&
+    itemNorm.includes(wantNorm)
+  ) {
+    return { matched: true, exact: false };
+  }
+  const coreTokens = wantTokens.filter((t) => t.length >= 2 || /^\d+$/.test(t));
+  if (coreTokens.length >= 2 && coreTokens.every((t) => itemTokenSet.has(t))) {
+    return { matched: true, exact: false };
+  }
+  return { matched: false, exact: false };
+}
 
 async function getSoundCloudClientIdNative(): Promise<string | null> {
   if (nativeScClientCache.id && Date.now() - nativeScClientCache.ts < 6 * 60 * 60 * 1000) {
@@ -1914,14 +2035,14 @@ async function getSoundCloudClientIdNative(): Promise<string | null> {
   try {
     const htmlRes = await httpRequestText('https://soundcloud.com', {
       headers: { 'User-Agent': UA_HEADER },
-      timeoutMs: 3200,
+      timeoutMs: 2800,
     });
     if (!htmlRes.ok || !htmlRes.text) return null;
     const scriptUrls = Array.from(
       htmlRes.text.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
     ).map((m) => m[0]);
     for (const su of scriptUrls.slice(-4)) {
-      const jsRes = await httpRequestText(su, { timeoutMs: 2800 });
+      const jsRes = await httpRequestText(su, { timeoutMs: 2400 });
       const match = jsRes.ok ? jsRes.text.match(/client_id:"([a-zA-Z0-9]{20,40})"/) : null;
       if (match?.[1]) {
         nativeScClientCache.ts = Date.now();
@@ -1954,9 +2075,7 @@ async function resolveSoundCloudCandidatesNative(
   if (!clientId) return [];
 
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
-  const wantTitleNorm = normalizeMatchKey(cleanTitle);
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
-  const wantVariant = NATIVE_SC_UNWANTED_RE.test(title);
 
   try {
     const sr = await fetchJsonSafe<{
@@ -1975,30 +2094,33 @@ async function resolveSoundCloudCandidatesNative(
         };
       }>;
     }>(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=15&client_id=${encodeURIComponent(clientId)}`,
-      { timeoutMs: 3200 },
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(clientId)}`,
+      { timeoutMs: 2800 },
     );
 
     const scored: Array<{
       score: number;
       trackId: string;
       transcodingUrl: string;
-      isProgressive: boolean;
     }> = [];
 
     for (const item of sr?.collection ?? []) {
-      if (!item.title || item.policy === 'SNIP' || (item.duration || 0) < 60000 || (item.duration || 0) > 540000) {
+      const durMs = item.duration || 0;
+      if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) {
         continue;
       }
-      if (!wantVariant && NATIVE_SC_UNWANTED_RE.test(item.title)) continue;
+      if (!expectedDurationSec && durMs > 460000) continue;
+      if (hasUnwantedNativeScVariant(title, item.title)) continue;
+      const titleMatch = matchesNativeSoundCloudTitle(
+        cleanTitle,
+        item.title,
+        Boolean(expectedDurationSec && expectedDurationSec > 60),
+      );
+      if (!titleMatch.matched) continue;
+
       const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
       const itemUserNorm = normalizeMatchKey(item.user?.username || '');
       const itemPubNorm = normalizeMatchKey(item.publisher_metadata?.artist || '');
-      const titleMatches =
-        itemTitleNorm === wantTitleNorm ||
-        (wantTitleNorm.length >= 3 &&
-          (itemTitleNorm.includes(wantTitleNorm) || wantTitleNorm.includes(itemTitleNorm)));
-      if (!titleMatches) continue;
       const artistMatches =
         !wantArtistNorm ||
         itemUserNorm.includes(wantArtistNorm) ||
@@ -2007,8 +2129,8 @@ async function resolveSoundCloudCandidatesNative(
       if (!artistMatches) continue;
 
       if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
-        if (diff > 28) continue;
+        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
+        if (diff > 32) continue;
       }
 
       const trans = item.media?.transcodings ?? [];
@@ -2029,12 +2151,12 @@ async function resolveSoundCloudCandidatesNative(
       if (!chosen?.url) continue;
 
       let score = 0;
-      if (itemTitleNorm === wantTitleNorm) score += 20;
+      if (titleMatch.exact) score += 20;
       if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
       if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
       if (chosen.format?.protocol === 'progressive') score += 8;
       if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round((item.duration || 0) / 1000) - expectedDurationSec);
+        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
         score += Math.max(0, 15 - diff);
       }
 
@@ -2042,25 +2164,26 @@ async function resolveSoundCloudCandidatesNative(
         score,
         trackId: `sc_${item.id || 'tr'}`,
         transcodingUrl: chosen.url,
-        isProgressive: chosen.format?.protocol === 'progressive',
       });
     }
 
     scored.sort((a, b) => b.score - a.score);
-    const out: NativeAudioCandidate[] = [];
-    for (const cand of scored.slice(0, 3)) {
-      const uJson = await fetchJsonSafe<{ url?: string }>(
-        `${cand.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
-        { timeoutMs: 2500 },
-      );
-      if (uJson?.url) {
-        out.push({
+    const top = scored.slice(0, 2);
+    const resolvedList = await Promise.all(
+      top.map(async (cand) => {
+        const uJson = await fetchJsonSafe<{ url?: string }>(
+          `${cand.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
+          { timeoutMs: 2200 },
+        );
+        if (!uJson?.url) return null;
+        return {
           url: uJson.url,
           userAgent: 'Sonora/1.1',
           videoId: cand.trackId,
-        });
-      }
-    }
+        } satisfies NativeAudioCandidate;
+      }),
+    );
+    const out = resolvedList.filter((x): x is NativeAudioCandidate => Boolean(x));
 
     if (out.length > 0) {
       nativeScCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
@@ -2078,7 +2201,7 @@ export async function resolveNativeDirectAudioCandidates(
   durationSec?: number,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || (videoIds.length === 0 && !title)) return [];
-  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
+  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 2);
 
   const cleanPlayerUrl = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
@@ -2139,90 +2262,51 @@ export async function resolveNativeDirectAudioCandidates(
     ? [iosClient, vrClient]
     : [vrClient, iosClient];
 
-  const fallbackClients: MobileClientConfig[] = [
-    {
-      ua: NATIVE_ANDROID_USER_AGENT,
-      headers: {
-        'X-YouTube-Client-Name': '3',
-        'X-YouTube-Client-Version': '20.10.38',
-      },
-      client: {
-        clientName: 'ANDROID',
-        clientVersion: '20.10.38',
-        androidSdkVersion: 34,
-        hl: 'es',
-        gl: 'ES',
-      },
+  const fallbackClient: MobileClientConfig = {
+    ua: NATIVE_ANDROID_USER_AGENT,
+    headers: {
+      'X-YouTube-Client-Name': '3',
+      'X-YouTube-Client-Version': '20.10.38',
     },
-    {
-      ua: 'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip',
-      headers: {
-        'X-YouTube-Client-Name': '28',
-        'X-YouTube-Client-Version': '1.56.21',
-      },
-      client: {
-        clientName: 'ANDROID_VR',
-        clientVersion: '1.56.21',
-        deviceMake: 'Oculus',
-        deviceModel: 'Quest 3',
-        osName: 'Android',
-        osVersion: '12',
-        androidSdkVersion: 32,
-        hl: 'es',
-        gl: 'ES',
-      },
+    client: {
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      androidSdkVersion: 34,
+      hl: 'es',
+      gl: 'ES',
     },
-    {
-      ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
-      client: {
-        clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-        clientVersion: '2.0',
-        hl: 'es',
-        gl: 'ES',
-      },
-      thirdParty: { embedUrl: 'https://www.youtube.com/' },
-      useWebContext: true,
-    },
-  ];
+  };
 
   const queryClient = async (
     videoId: string,
     cfg: MobileClientConfig,
-    webCtx?: { visitorData: string; apiKey: string },
   ): Promise<NativeAudioCandidate[]> => {
-    const endpoint =
-      cfg.useWebContext && webCtx?.apiKey
-        ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(webCtx.apiKey)}&prettyPrint=false`
-        : cleanPlayerUrl;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'User-Agent': cfg.ua,
       ...(cfg.headers || {}),
-      ...(cfg.useWebContext && webCtx?.visitorData ? { 'X-Goog-Visitor-Id': webCtx.visitorData } : {}),
     };
-    const clientPayload: Record<string, unknown> = {
-      ...cfg.client,
-      ...(cfg.useWebContext && webCtx?.visitorData ? { visitorData: webCtx.visitorData } : {}),
-    };
-    const context: Record<string, unknown> = { client: clientPayload };
-    if (cfg.thirdParty) context.thirdParty = cfg.thirdParty;
-
-    const res = await fetchJsonSafe<InnertubePlayerResponse>(endpoint, {
+    const res = await fetchJsonSafe<InnertubePlayerResponse>(cleanPlayerUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        context,
+        context: { client: cfg.client },
         videoId,
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 3800,
+      timeoutMs: 2200,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
 
   const collected: NativeAudioCandidate[] = [];
   const seenUrls = new Set<string>();
+
+  // Start SoundCloud lookup in parallel immediately so fallback adds zero latency if YouTube fails
+  const scPromise = title
+    ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec)
+    : Promise.resolve<NativeAudioCandidate[]>([]);
 
   for (const videoId of validIds) {
     const cached = directAudioCandidatesCache.get(videoId);
@@ -2233,7 +2317,7 @@ export async function resolveNativeDirectAudioCandidates(
           collected.push(c);
         }
       }
-      if (collected.length > 0) break;
+      if (collected.length > 0) return collected;
     }
 
     const perVideo: NativeAudioCandidate[] = [];
@@ -2245,17 +2329,8 @@ export async function resolveNativeDirectAudioCandidates(
     }
 
     if (perVideo.length === 0) {
-      let webCtx: { visitorData: string; apiKey: string } | undefined;
-      for (const cfg of fallbackClients) {
-        if (cfg.useWebContext && !webCtx) {
-          webCtx = await getYouTubeVisitorContext(videoId);
-        }
-        const found = await queryClient(videoId, cfg, webCtx);
-        if (found.length > 0) {
-          perVideo.push(...found);
-          break;
-        }
-      }
+      const fbFound = await queryClient(videoId, fallbackClient);
+      perVideo.push(...fbFound);
     }
 
     if (perVideo.length > 0) {
@@ -2266,17 +2341,15 @@ export async function resolveNativeDirectAudioCandidates(
           collected.push(c);
         }
       }
-      break;
+      return collected;
     }
   }
 
-  if (title) {
-    const scCandidates = await resolveSoundCloudCandidatesNative(title, artist || '', durationSec);
-    for (const sc of scCandidates) {
-      if (!seenUrls.has(sc.url)) {
-        seenUrls.add(sc.url);
-        collected.push(sc);
-      }
+  const scCandidates = await scPromise;
+  for (const sc of scCandidates) {
+    if (!seenUrls.has(sc.url)) {
+      seenUrls.add(sc.url);
+      collected.push(sc);
     }
   }
 
