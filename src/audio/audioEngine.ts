@@ -1,3 +1,4 @@
+import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   fetchFullTrackDirectAudioCandidates,
   fetchFullTrackVideoIds,
@@ -7,6 +8,60 @@ import {
   type NativeAudioCandidate,
 } from '../lib/apkFallback';
 import type { EqualizerPreset, Track } from '../types/music';
+
+interface SonoraMediaStatePayload {
+  nativeActive?: boolean;
+  playing?: boolean;
+  generation?: number;
+  endedGen?: number;
+  errorGen?: number;
+  positionSec?: number;
+  durationSec?: number;
+  autoTrackId?: string;
+  autoTrackGen?: number;
+}
+
+interface SonoraMediaEventPayload {
+  type?: string;
+  gen?: number;
+  extra?: string | null;
+}
+
+interface SonoraMediaCapPlugin {
+  playUrl(options: {
+    url: string;
+    title: string;
+    artist: string;
+    userAgent: string;
+    startSec: number;
+    volume: number;
+    muted: boolean;
+    isLive: boolean;
+  }): Promise<{ generation: number }>;
+  preparePlaying(options: { title: string; artist: string }): Promise<void>;
+  setNextTrack(options: {
+    url: string;
+    title: string;
+    artist: string;
+    userAgent: string;
+    trackId: string;
+  }): Promise<void>;
+  clearNextTrack(): Promise<void>;
+  pausePlayback(): Promise<void>;
+  resumePlayback(): Promise<void>;
+  seekTo(options: { seconds: number }): Promise<void>;
+  setVolume(options: { volume: number; muted: boolean }): Promise<void>;
+  stopNativeAudio(): Promise<void>;
+  getState(): Promise<SonoraMediaStatePayload>;
+  setPlaybackState(options: { playing: boolean; title: string; artist: string }): Promise<void>;
+  addListener(
+    eventName: 'mediaEvent',
+    listenerFunc: (event: SonoraMediaEventPayload) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+const SonoraMediaCap: SonoraMediaCapPlugin | null =
+  typeof window !== 'undefined' ? registerPlugin<SonoraMediaCapPlugin>('SonoraMedia') : null;
 
 export interface EqBands {
   low: number; // -12 to +12 dB
@@ -142,6 +197,9 @@ class SonoraAudioEngine {
   private onRemoteActionCb?: (action: 'play' | 'pause' | 'next' | 'prev') => void;
   private onNativeTrackAdvancedCb?: (trackId: string) => void;
 
+  private lastHandledNativeEventKey = '';
+  private lastHandledNativeEventAt = 0;
+
   private getNativeBridge(): {
     playUrl?: (
       url: string,
@@ -207,66 +265,78 @@ class SonoraAudioEngine {
     );
   }
 
+  private handleIncomingNativeEvent(detail: SonoraMediaEventPayload): void {
+    const evType = detail.type || '';
+    const evGen = Number(detail.gen || 0);
+    const evKey = `${evType}:${evGen}:${detail.extra ?? ''}`;
+    const now = performance.now();
+    if (evKey === this.lastHandledNativeEventKey && now - this.lastHandledNativeEventAt < 450) {
+      return;
+    }
+    this.lastHandledNativeEventKey = evKey;
+    this.lastHandledNativeEventAt = now;
+
+    if (evType === 'remote_next') {
+      this.onRemoteActionCb?.('next');
+      return;
+    }
+    if (evType === 'remote_prev') {
+      this.onRemoteActionCb?.('prev');
+      return;
+    }
+    if (evType === 'remote_pause') {
+      if (this.isPlaying) {
+        this.isPlaying = false;
+        this.onRemoteActionCb?.('pause');
+      }
+      return;
+    }
+    if (evType === 'remote_play') {
+      if (!this.isPlaying) {
+        this.isPlaying = true;
+        this.onRemoteActionCb?.('play');
+      }
+      return;
+    }
+    if (evType === 'remote_seek' && detail.extra) {
+      const s = Number.parseFloat(detail.extra);
+      if (Number.isFinite(s) && s >= 0) {
+        this.positionSec = s;
+        this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+      }
+      return;
+    }
+    if (evType === 'next_started' && detail.extra && evGen > 0) {
+      this.applyNativeAutoAdvance(evGen, detail.extra);
+      return;
+    }
+
+    if (!this.usingNativeService || evGen !== this.nativeGen) return;
+
+    if (evType === 'ready' && detail.extra) {
+      const dur = Number.parseFloat(detail.extra);
+      if (Number.isFinite(dur) && dur > 0 && !this.nativeTrack?.isLive) {
+        this.durationSec = Math.max(1, Math.round(dur));
+        this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+      }
+    } else if (evType === 'ended') {
+      this.handleNativeEnded();
+    } else if (evType === 'error') {
+      this.handleNativeFailure();
+    }
+  }
+
   private ensureNativeEventHook(): void {
     if (this.nativeHooked || typeof window === 'undefined') return;
     this.nativeHooked = true;
-    window.addEventListener('sonora-native-media', ((ev: CustomEvent<{
-      type?: string;
-      gen?: number;
-      extra?: string | null;
-    }>) => {
-      const detail = ev.detail || {};
-      const evType = detail.type || '';
-      const evGen = Number(detail.gen || 0);
-      if (evType === 'remote_next') {
-        this.onRemoteActionCb?.('next');
-        return;
-      }
-      if (evType === 'remote_prev') {
-        this.onRemoteActionCb?.('prev');
-        return;
-      }
-      if (evType === 'remote_pause') {
-        if (this.isPlaying) {
-          this.isPlaying = false;
-          this.onRemoteActionCb?.('pause');
-        }
-        return;
-      }
-      if (evType === 'remote_play') {
-        if (!this.isPlaying) {
-          this.isPlaying = true;
-          this.onRemoteActionCb?.('play');
-        }
-        return;
-      }
-      if (evType === 'remote_seek' && detail.extra) {
-        const s = Number.parseFloat(detail.extra);
-        if (Number.isFinite(s) && s >= 0) {
-          this.positionSec = s;
-          this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
-        }
-        return;
-      }
-      if (evType === 'next_started' && detail.extra && evGen > 0) {
-        this.applyNativeAutoAdvance(evGen, detail.extra);
-        return;
-      }
-
-      if (!this.usingNativeService || evGen !== this.nativeGen) return;
-
-      if (evType === 'ready' && detail.extra) {
-        const dur = Number.parseFloat(detail.extra);
-        if (Number.isFinite(dur) && dur > 0 && !this.nativeTrack?.isLive) {
-          this.durationSec = Math.max(1, Math.round(dur));
-          this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
-        }
-      } else if (evType === 'ended') {
-        this.handleNativeEnded();
-      } else if (evType === 'error') {
-        this.handleNativeFailure();
-      }
+    window.addEventListener('sonora-native-media', ((ev: CustomEvent<SonoraMediaEventPayload>) => {
+      this.handleIncomingNativeEvent(ev.detail || {});
     }) as EventListener);
+    if (isNativeApp() && SonoraMediaCap) {
+      void SonoraMediaCap.addListener('mediaEvent', (payload) => {
+        this.handleIncomingNativeEvent(payload || {});
+      }).catch(() => {});
+    }
   }
 
   private applyNativeAutoAdvance(newGen: number, trackId: string): void {
@@ -295,6 +365,75 @@ class SonoraAudioEngine {
     this.onEndedCb?.();
   }
 
+  private async invokeNativePlayUrl(
+    url: string,
+    title: string,
+    artist: string,
+    userAgent: string,
+    startSec: number,
+    volume: number,
+    muted: boolean,
+    isLive: boolean,
+  ): Promise<number> {
+    const bridge = this.getNativeBridge();
+    if (bridge?.playUrl) {
+      const g = bridge.playUrl(url, title, artist, userAgent, startSec, volume, muted, isLive);
+      if (g > 0) return g;
+    }
+    if (isNativeApp() && SonoraMediaCap) {
+      try {
+        const res = await SonoraMediaCap.playUrl({
+          url,
+          title,
+          artist,
+          userAgent,
+          startSec,
+          volume,
+          muted,
+          isLive,
+        });
+        return Number(res?.generation || 0);
+      } catch {
+        return 0;
+      }
+    }
+    return 0;
+  }
+
+  private pushNextTrackToNative(payload: {
+    url: string;
+    title: string;
+    artist: string;
+    userAgent: string;
+    trackId: string;
+  }): void {
+    const bridge = this.getNativeBridge();
+    if (bridge?.setNextTrack) {
+      bridge.setNextTrack(
+        payload.url,
+        payload.title,
+        payload.artist,
+        payload.userAgent,
+        payload.trackId,
+      );
+      return;
+    }
+    if (isNativeApp() && SonoraMediaCap) {
+      void SonoraMediaCap.setNextTrack(payload).catch(() => {});
+    }
+  }
+
+  private clearNextTrackOnNative(): void {
+    const bridge = this.getNativeBridge();
+    if (bridge?.clearNextTrack) {
+      bridge.clearNextTrack();
+      return;
+    }
+    if (isNativeApp() && SonoraMediaCap) {
+      void SonoraMediaCap.clearNextTrack().catch(() => {});
+    }
+  }
+
   private handleNativeFailure(): void {
     if (!this.usingNativeService || this.nativeErrorHandled) return;
     const gen = this.nativePlayGen;
@@ -311,9 +450,9 @@ class SonoraAudioEngine {
     ) {
       const nextCand = this.nativeCandidates[nextCandidateIdx];
       this.nativeCandidateIndex = nextCandidateIdx;
-      const bridge = this.getNativeBridge();
-      if (bridge?.playUrl && nextCand?.url) {
-        const nextNativeGen = bridge.playUrl(
+      if (nextCand?.url) {
+        this.nativeErrorHandled = true;
+        void this.invokeNativePlayUrl(
           nextCand.url,
           track.title || 'Sonora',
           track.artist || '',
@@ -322,13 +461,17 @@ class SonoraAudioEngine {
           this.volume,
           this.muted,
           Boolean(track.isLive),
-        );
-        if (nextNativeGen > 0) {
-          this.nativeGen = nextNativeGen;
-          this.nativeFallbackUrl = nextCand.url;
-          this.nativeErrorHandled = false;
-          return;
-        }
+        ).then((nextNativeGen) => {
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (nextNativeGen > 0) {
+            this.nativeGen = nextNativeGen;
+            this.nativeFallbackUrl = nextCand.url;
+            this.nativeErrorHandled = false;
+            return;
+          }
+          this.handleNativeFailure();
+        });
+        return;
       }
     }
 
@@ -358,52 +501,55 @@ class SonoraAudioEngine {
     void this.playPreviewOrSynth(track, resumePos, gen, true);
   }
 
+  private applyNativePolledState(st: SonoraMediaStatePayload): void {
+    if (!this.usingNativeService) return;
+    if (
+      st.autoTrackId &&
+      Number(st.autoTrackGen || 0) > this.nativeGen &&
+      Number(st.autoTrackGen || 0) > this.lastAutoTrackGenHandled
+    ) {
+      this.applyNativeAutoAdvance(Number(st.autoTrackGen), st.autoTrackId);
+    }
+    if (Number(st.endedGen || 0) === this.nativeGen) {
+      this.handleNativeEnded();
+      return;
+    }
+    if (Number(st.errorGen || 0) === this.nativeGen) {
+      this.handleNativeFailure();
+      return;
+    }
+    if (!this.isPlaying) return;
+    if (
+      typeof st.durationSec === 'number' &&
+      st.durationSec > 1 &&
+      !this.nativeTrack?.isLive
+    ) {
+      this.durationSec = Math.max(1, Math.round(st.durationSec));
+    }
+    if (typeof st.positionSec === 'number' && st.positionSec >= 0) {
+      this.positionSec = this.nativeTrack?.isLive ? 0 : st.positionSec;
+    }
+    this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+  }
+
   private startNativePollTimer(): void {
     this.clearNativePollTimer();
     this.nativePollTimer = window.setInterval(() => {
       if (!this.usingNativeService) return;
       const raw = this.getNativeBridge()?.getState?.();
-      if (!raw) return;
-      try {
-        const st = JSON.parse(raw) as {
-          nativeActive?: boolean;
-          generation?: number;
-          endedGen?: number;
-          errorGen?: number;
-          positionSec?: number;
-          durationSec?: number;
-          autoTrackId?: string;
-          autoTrackGen?: number;
-        };
-        if (
-          st.autoTrackId &&
-          Number(st.autoTrackGen || 0) > this.nativeGen &&
-          Number(st.autoTrackGen || 0) > this.lastAutoTrackGenHandled
-        ) {
-          this.applyNativeAutoAdvance(Number(st.autoTrackGen), st.autoTrackId);
+      if (raw) {
+        try {
+          const st = JSON.parse(raw) as SonoraMediaStatePayload;
+          this.applyNativePolledState(st);
+        } catch {
+          // Ignore malformed bridge JSON
         }
-        if (Number(st.endedGen || 0) === this.nativeGen) {
-          this.handleNativeEnded();
-          return;
-        }
-        if (Number(st.errorGen || 0) === this.nativeGen) {
-          this.handleNativeFailure();
-          return;
-        }
-        if (!this.isPlaying) return;
-        if (
-          typeof st.durationSec === 'number' &&
-          st.durationSec > 1 &&
-          !this.nativeTrack?.isLive
-        ) {
-          this.durationSec = Math.max(1, Math.round(st.durationSec));
-        }
-        if (typeof st.positionSec === 'number' && st.positionSec >= 0) {
-          this.positionSec = this.nativeTrack?.isLive ? 0 : st.positionSec;
-        }
-        this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
-      } catch {
-        // Ignore malformed bridge JSON
+        return;
+      }
+      if (isNativeApp() && SonoraMediaCap) {
+        void SonoraMediaCap.getState()
+          .then((st) => this.applyNativePolledState(st || {}))
+          .catch(() => {});
       }
     }, 350);
   }
@@ -417,16 +563,24 @@ class SonoraAudioEngine {
 
   private syncAndroidNativeMedia(playing: boolean, track?: Track | null): void {
     if (typeof window === 'undefined') return;
+    const title = track?.title || 'Sonora';
+    const artist = track?.artist || '';
     try {
       const bridge = this.getNativeBridge();
-      if (playing && bridge?.preparePlaying) {
-        bridge.preparePlaying(track?.title || 'Sonora', track?.artist || '');
-      } else {
-        bridge?.setPlaybackState?.(
-          playing,
-          track?.title || 'Sonora',
-          track?.artist || '',
-        );
+      if (bridge) {
+        if (playing && bridge.preparePlaying) {
+          bridge.preparePlaying(title, artist);
+        } else {
+          bridge.setPlaybackState?.(playing, title, artist);
+        }
+        return;
+      }
+      if (isNativeApp() && SonoraMediaCap) {
+        if (playing) {
+          void SonoraMediaCap.preparePlaying({ title, artist }).catch(() => {});
+        } else {
+          void SonoraMediaCap.setPlaybackState({ playing, title, artist }).catch(() => {});
+        }
       }
     } catch {
       // Ignore outside Android WebView
@@ -495,7 +649,7 @@ class SonoraAudioEngine {
   }
 
   private startKeepAlive(): void {
-    if (isNativeApp() && this.getNativeBridge()) return;
+    if (isNativeApp()) return;
     if (typeof document === 'undefined' || !this.isPlaying || this.usingPreviewStream) return;
     if (!this.keepAliveAudio) {
       const ka = new Audio(this.getSilentWavUrl());
@@ -778,7 +932,7 @@ class SonoraAudioEngine {
                 ) {
                   this.stopYtOnly();
                   if (
-                    this.playNativeAudioStream(
+                    await this.playNativeAudioStream(
                       first.url,
                       track,
                       resumeSec,
@@ -927,36 +1081,30 @@ class SonoraAudioEngine {
   }
 
   public prefetchTrack(track: Track | null | undefined): void {
-    const bridge = this.getNativeBridge();
     if (!track) {
       this.queuedNextNativePayload = null;
-      bridge?.clearNextTrack?.();
+      if (isNativeApp()) this.clearNextTrackOnNative();
       return;
     }
 
     if (track.source === 'catalog') {
       if (isNativeApp() && track.previewUrl) {
-        this.queuedNextNativePayload = {
+        const payload = {
           trackId: track.id,
           title: track.title || 'Sonora',
           artist: track.artist || '',
           url: track.previewUrl,
           userAgent: '',
         };
-        bridge?.setNextTrack?.(
-          track.previewUrl,
-          track.title || 'Sonora',
-          track.artist || '',
-          '',
-          track.id,
-        );
+        this.queuedNextNativePayload = payload;
+        this.pushNextTrackToNative(payload);
       }
       return;
     }
 
     if (track.source === 'radio' || track.source === 'podcast') {
       this.queuedNextNativePayload = null;
-      bridge?.clearNextTrack?.();
+      if (isNativeApp()) this.clearNextTrackOnNative();
       return;
     }
 
@@ -966,38 +1114,28 @@ class SonoraAudioEngine {
         const cands = await fetchFullTrackDirectAudioCandidates(ids);
         const best = cands[0];
         if (best?.url) {
-          this.queuedNextNativePayload = {
+          const payload = {
             trackId: track.id,
             title: track.title || 'Sonora',
             artist: track.artist || '',
             url: best.url,
             userAgent: best.userAgent,
           };
-          this.getNativeBridge()?.setNextTrack?.(
-            best.url,
-            track.title || 'Sonora',
-            track.artist || '',
-            best.userAgent,
-            track.id,
-          );
+          this.queuedNextNativePayload = payload;
+          this.pushNextTrackToNative(payload);
           return;
         }
       }
       if (track.previewUrl) {
-        this.queuedNextNativePayload = {
+        const payload = {
           trackId: track.id,
           title: track.title || 'Sonora',
           artist: track.artist || '',
           url: track.previewUrl,
           userAgent: '',
         };
-        this.getNativeBridge()?.setNextTrack?.(
-          track.previewUrl,
-          track.title || 'Sonora',
-          track.artist || '',
-          '',
-          track.id,
-        );
+        this.queuedNextNativePayload = payload;
+        this.pushNextTrackToNative(payload);
       }
     });
     if (!isNativeApp()) {
@@ -1034,7 +1172,7 @@ class SonoraAudioEngine {
     }
   }
 
-  private playNativeAudioStream(
+  private async playNativeAudioStream(
     streamUrl: string,
     track: Track,
     startSec: number,
@@ -1042,13 +1180,11 @@ class SonoraAudioEngine {
     userAgent: string,
     fallbackVideoIds?: string[],
     allCandidates?: NativeAudioCandidate[],
-  ): boolean {
-    if (this.playGeneration !== gen || !this.isPlaying) return false;
-    const bridge = this.getNativeBridge();
-    if (!bridge?.playUrl || !streamUrl) return false;
+  ): Promise<boolean> {
+    if (this.playGeneration !== gen || !this.isPlaying || !streamUrl) return false;
     try {
       this.stopKeepAlive();
-      const nativeGen = bridge.playUrl(
+      const nativeGen = await this.invokeNativePlayUrl(
         streamUrl,
         track.title || 'Sonora',
         track.artist || '',
@@ -1058,7 +1194,9 @@ class SonoraAudioEngine {
         this.muted,
         Boolean(track.isLive),
       );
-      if (!nativeGen || nativeGen <= 0) return false;
+      if (this.playGeneration !== gen || !this.isPlaying || !nativeGen || nativeGen <= 0) {
+        return false;
+      }
       this.usingNativeService = true;
       this.nativeGen = nativeGen;
       this.nativePlayGen = gen;
@@ -1070,13 +1208,7 @@ class SonoraAudioEngine {
       this.nativeErrorHandled = false;
       this.nativeEndedHandled = false;
       if (this.queuedNextNativePayload && this.queuedNextNativePayload.trackId !== track.id) {
-        bridge.setNextTrack?.(
-          this.queuedNextNativePayload.url,
-          this.queuedNextNativePayload.title,
-          this.queuedNextNativePayload.artist,
-          this.queuedNextNativePayload.userAgent,
-          this.queuedNextNativePayload.trackId,
-        );
+        this.pushNextTrackToNative(this.queuedNextNativePayload);
       }
       this.startNativePollTimer();
       return true;
@@ -1112,7 +1244,7 @@ class SonoraAudioEngine {
           const first = candidates[0];
           if (first?.url) {
             if (
-              this.playNativeAudioStream(
+              await this.playNativeAudioStream(
                 first.url,
                 track,
                 startSec,
@@ -1281,7 +1413,7 @@ class SonoraAudioEngine {
       if (
         !skipNativePreview &&
         isNativeApp() &&
-        this.playNativeAudioStream(streamUrl, track, startSec, gen, '')
+        (await this.playNativeAudioStream(streamUrl, track, startSec, gen, ''))
       ) {
         return;
       }
@@ -1322,7 +1454,9 @@ class SonoraAudioEngine {
     }
     this.stopKeepAlive();
     if (this.usingNativeService) {
-      this.getNativeBridge()?.pausePlayback?.();
+      const bridge = this.getNativeBridge();
+      if (bridge?.pausePlayback) bridge.pausePlayback();
+      else if (isNativeApp() && SonoraMediaCap) void SonoraMediaCap.pausePlayback().catch(() => {});
       return;
     }
     this.syncAndroidNativeMedia(false, this.currentTrack);
@@ -1350,7 +1484,9 @@ class SonoraAudioEngine {
     }
     this.isPlaying = true;
     if (this.usingNativeService) {
-      this.getNativeBridge()?.resumePlayback?.();
+      const bridge = this.getNativeBridge();
+      if (bridge?.resumePlayback) bridge.resumePlayback();
+      else if (isNativeApp() && SonoraMediaCap) void SonoraMediaCap.resumePlayback().catch(() => {});
       return;
     }
     this.syncAndroidNativeMedia(true, this.currentTrack);
@@ -1391,7 +1527,11 @@ class SonoraAudioEngine {
     const clamped = Math.max(0, Math.min(this.durationSec, seconds));
     this.positionSec = clamped;
     if (this.usingNativeService) {
-      this.getNativeBridge()?.seekTo?.(clamped);
+      const bridge = this.getNativeBridge();
+      if (bridge?.seekTo) bridge.seekTo(clamped);
+      else if (isNativeApp() && SonoraMediaCap) {
+        void SonoraMediaCap.seekTo({ seconds: clamped }).catch(() => {});
+      }
     } else if (this.usingYouTubeStream && this.ytPlayer) {
       try {
         this.ytPlayer.seekTo(clamped, true);
@@ -1407,7 +1547,11 @@ class SonoraAudioEngine {
   public setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(1, vol));
     if (this.usingNativeService) {
-      this.getNativeBridge()?.setVolume?.(this.volume, this.muted);
+      const bridge = this.getNativeBridge();
+      if (bridge?.setVolume) bridge.setVolume(this.volume, this.muted);
+      else if (isNativeApp() && SonoraMediaCap) {
+        void SonoraMediaCap.setVolume({ volume: this.volume, muted: this.muted }).catch(() => {});
+      }
     }
     if (this.ytPlayer) {
       try {
@@ -1654,10 +1798,13 @@ class SonoraAudioEngine {
       this.usingNativeService = false;
       this.nativeTrack = null;
       this.nativeFallbackVideoIds = [];
+      const bridge = this.getNativeBridge();
       if (keepNativeService) {
-        this.getNativeBridge()?.stopNativeAudio?.();
+        if (bridge?.stopNativeAudio) bridge.stopNativeAudio();
+        else if (isNativeApp() && SonoraMediaCap) void SonoraMediaCap.stopNativeAudio().catch(() => {});
       } else {
-        this.getNativeBridge()?.pausePlayback?.();
+        if (bridge?.pausePlayback) bridge.pausePlayback();
+        else if (isNativeApp() && SonoraMediaCap) void SonoraMediaCap.pausePlayback().catch(() => {});
       }
     }
     this.stopYtOnly();
