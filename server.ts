@@ -3581,6 +3581,7 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Accept-Language': 'es-ES,es;q=0.9',
+        Referer: 'https://www.google.com/',
       },
       signal: AbortSignal.timeout(2400),
     });
@@ -3614,9 +3615,11 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
         const eprRaw = cfg.PLAYER_VARS?.embedded_player_response;
         if (eprRaw) {
           const epr = JSON.parse(eprRaw) as {
-            previewPlayabilityStatus?: { status?: string };
+            previewPlayabilityStatus?: { status?: string; playableInEmbed?: boolean };
           };
           const status = epr.previewPlayabilityStatus?.status;
+          const playableInEmbed = epr.previewPlayabilityStatus?.playableInEmbed;
+          if (playableInEmbed === false) return false;
           if (status) return status === 'OK';
         }
       }
@@ -3712,6 +3715,9 @@ async function searchFullTrackIdsServer(
         score -= 12;
       }
       if (candChannelNorm.endsWith('topic') || candChannelNorm.includes(`${targetArtistNorm} topic`)) {
+        score += 22;
+      }
+      if (/\b(official audio|audio oficial|topic)\b/i.test(normCandFull)) {
         score += 12;
       }
     }
@@ -3885,14 +3891,14 @@ async function searchFullTrackIdsServer(
     const sorted = Array.from(candidatesById.values())
       .filter((c) => c.score >= 10)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+      .slice(0, 6);
 
     const playableFlags = await Promise.all(sorted.map((c) => isYouTubeEmbedPlayable(c.videoId)));
     const playable = sorted.filter((_, idx) => playableFlags[idx]);
-    const finalList = playable.length > 0 ? playable : sorted.slice(0, 2);
+    const finalList = playable.length > 0 ? playable : sorted.slice(0, 3);
 
     const payload = {
-      videoIds: finalList.slice(0, 3).map((c) => c.videoId),
+      videoIds: finalList.slice(0, 4).map((c) => c.videoId),
       durationSec: finalList[0]?.durationSec,
     };
     fullTrackCache.set(cacheKey, { ts: Date.now(), data: payload });
@@ -4445,7 +4451,7 @@ async function resolveSoundCloudProgressiveFull(
 
       if (expectedDurationSec && expectedDurationSec > 60) {
         const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-        if (diff > 32) continue;
+        if (diff > 45) continue;
       }
 
       const trans = item.media?.transcodings ?? [];
