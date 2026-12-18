@@ -13,6 +13,7 @@ import {
   resolveTrackStreamOnServer,
   type NativeAudioCandidate,
 } from '../lib/apkFallback';
+import { prewarmNativeAudioResolvers } from '../lib/nativeCatalog';
 import type { EqualizerPreset, Track } from '../types/music';
 
 interface SonoraMediaStatePayload {
@@ -566,24 +567,25 @@ class SonoraAudioEngine {
     }
 
     if (this.isAndroidNative()) {
-      const triedAltFullSource = triedCandidates.some(
-        (c) => c.videoId.startsWith('sc_') || c.videoId.startsWith('aud_'),
-      );
+      const triedUrls = new Set(triedCandidates.map((c) => c.url));
+      const triedSc = triedCandidates.some((c) => c.videoId.startsWith('sc_'));
+      const triedAud = triedCandidates.some((c) => c.videoId.startsWith('aud_'));
       void (async () => {
         if (
-          !triedAltFullSource &&
+          !(triedSc && triedAud) &&
           this.nativeAltRetryGen !== gen &&
           track.source !== 'catalog' &&
           track.title
         ) {
           this.nativeAltRetryGen = gen;
           const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-          const altCandidates = await fetchFullTrackDirectAudioCandidates(
+          const altRaw = await fetchFullTrackDirectAudioCandidates(
             [],
             track.title,
             track.artist,
             expectedDur,
           );
+          const altCandidates = altRaw.filter((c) => c.url && !triedUrls.has(c.url));
           if (this.playGeneration !== gen || !this.isPlaying) return;
           const firstAlt = altCandidates[0];
           if (firstAlt?.url) {
@@ -1049,6 +1051,9 @@ class SonoraAudioEngine {
 
   private ensureVisibilityHooks(): void {
     this.ensureNativeEventHook();
+    if (this.isAndroidNative()) {
+      prewarmNativeAudioResolvers();
+    }
     if (this.visibilityHooked || typeof document === 'undefined') return;
     this.visibilityHooked = true;
     const handleVisibilityOrLifecycle = () => {
@@ -1657,13 +1662,13 @@ class SonoraAudioEngine {
           // Ignore nudge failure
         }
       }
-    }, 2400);
+    }, 1500);
     this.ytWatchdogTimer = window.setTimeout(() => {
       if (this.playGeneration !== gen || !this.usingYouTubeStream || !this.isPlaying) return;
       const state = this.ytPlayer?.getPlayerState?.();
       if (this.ytHasStartedPlaying || state === 1 || state === 3) return;
       this.handleYtError();
-    }, 7000);
+    }, 4200);
   }
 
   private clearYtPollTimer(): void {
@@ -2040,17 +2045,84 @@ class SonoraAudioEngine {
       if (isAndroidNative) {
         // Keep foreground wakelocks active while resolving stream URL
         this.syncAndroidNativeMedia(true, track);
-        const videoIds = await this.resolveFullTrackIds(track);
-        if (this.playGeneration !== gen || !this.isPlaying) return;
-
-        const candidates = await fetchFullTrackDirectAudioCandidates(
-          videoIds,
+        const videoIdsPromise = this.resolveFullTrackIds(track);
+        // Start SoundCloud & Audius immediately in parallel without waiting for YouTube search
+        const directAltPromise = fetchFullTrackDirectAudioCandidates(
+          [],
           track.title,
           track.artist,
           expectedDur,
         );
+        let resolvedVideoIds: string[] = [];
+        const ytCandidatesPromise = videoIdsPromise.then(async (ids) => {
+          resolvedVideoIds = ids;
+          if (ids.length === 0) return [] as NativeAudioCandidate[];
+          return fetchFullTrackDirectAudioCandidates(ids, track.title, track.artist, expectedDur);
+        });
+
+        const mergeUnique = (lists: NativeAudioCandidate[][]): NativeAudioCandidate[] => {
+          const out: NativeAudioCandidate[] = [];
+          const seen = new Set<string>();
+          for (const list of lists) {
+            for (const c of list) {
+              if (c?.url && !seen.has(c.url)) {
+                seen.add(c.url);
+                out.push(c);
+              }
+            }
+          }
+          return out;
+        };
+
+        let winner: 'yt' | 'alt' | 'timeout' = 'timeout';
+        let earlyYt: NativeAudioCandidate[] = [];
+        let earlyAlt: NativeAudioCandidate[] = [];
+
+        const raceOutcome = await new Promise<'yt' | 'alt' | 'timeout'>((resolve) => {
+          let settled = false;
+          let altGrace: number | null = null;
+          const done = (kind: 'yt' | 'alt' | 'timeout') => {
+            if (settled) return;
+            settled = true;
+            if (altGrace !== null) window.clearTimeout(altGrace);
+            window.clearTimeout(hardTimeout);
+            resolve(kind);
+          };
+          const hardTimeout = window.setTimeout(() => done('timeout'), 3500);
+          void ytCandidatesPromise
+            .then((cands) => {
+              earlyYt = cands;
+              if (cands.length > 0) done('yt');
+            })
+            .catch(() => {});
+          void directAltPromise
+            .then((cands) => {
+              earlyAlt = cands;
+              const hasDirectProgressive = cands.some((c) => !c.videoId.startsWith('sc_hls_'));
+              if (hasDirectProgressive && !altGrace) {
+                // Give YouTube a brief 180ms grace window, then start SoundCloud/Audius MP3 immediately
+                altGrace = window.setTimeout(() => done('alt'), 180);
+              }
+            })
+            .catch(() => {});
+        });
+        winner = raceOutcome;
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
+        let candidates: NativeAudioCandidate[] = [];
+        if (winner === 'yt' && earlyYt.length > 0) {
+          candidates = mergeUnique([earlyYt, earlyAlt]);
+        } else if (winner === 'alt' && earlyAlt.length > 0) {
+          const altProg = earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_'));
+          const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
+          candidates = mergeUnique([earlyYt, altProg, altHls]);
+        } else {
+          const [ytAll, altAll] = await Promise.all([ytCandidatesPromise, directAltPromise]);
+          candidates = mergeUnique([ytAll, altAll]);
+        }
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+
+        const videoIds = resolvedVideoIds;
         const first = candidates[0];
         if (first?.url) {
           if (
@@ -2278,7 +2350,7 @@ class SonoraAudioEngine {
         };
         const onOk = () => done(true);
         const onErr = () => done(false);
-        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 22000);
+        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 10000);
 
         audio.addEventListener('playing', onOk, { once: true });
         audio.addEventListener('canplay', onOk, { once: true });
