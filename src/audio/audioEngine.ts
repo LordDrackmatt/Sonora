@@ -183,6 +183,16 @@ class SonoraAudioEngine {
       directUrl?: string;
     }
   >();
+  private inflightStreamResolve = new Map<
+    string,
+    Promise<{
+      hasFull: boolean;
+      hasFallback: boolean;
+      streamMode: 'full' | 'fallback' | 'none';
+      videoIds: string[];
+      directUrl?: string;
+    }>
+  >();
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -1310,6 +1320,47 @@ class SonoraAudioEngine {
     return req;
   }
 
+  private resolveServerStreamCached(
+    track: Track,
+    ids: string[],
+  ): Promise<{
+    hasFull: boolean;
+    hasFallback: boolean;
+    streamMode: 'full' | 'fallback' | 'none';
+    videoIds: string[];
+    directUrl?: string;
+  }> {
+    const cacheKey = this.getFullTrackCacheKey(track);
+    const cached = this.prefetchedStreamMap.get(cacheKey);
+    if (cached && (cached.hasFull || cached.hasFallback)) {
+      return Promise.resolve(cached);
+    }
+    const inflight = this.inflightStreamResolve.get(cacheKey);
+    if (inflight) return inflight;
+
+    const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+    const req = resolveTrackStreamOnServer(
+      ids,
+      track.title,
+      track.artist,
+      expectedDur,
+      track.previewUrl,
+    )
+      .then((status) => {
+        const entry = { ...status, videoIds: ids };
+        if (status.hasFull || status.hasFallback) {
+          this.prefetchedStreamMap.set(cacheKey, entry);
+        }
+        return entry;
+      })
+      .finally(() => {
+        this.inflightStreamResolve.delete(cacheKey);
+      });
+
+    this.inflightStreamResolve.set(cacheKey, req);
+    return req;
+  }
+
   private ensureYouTubePlayer(): Promise<YTPlayerInstance | null> {
     if (this.ytPlayer) return Promise.resolve(this.ytPlayer);
     if (this.ytReadyPromise) return this.ytReadyPromise;
@@ -1487,26 +1538,28 @@ class SonoraAudioEngine {
   private handleYtError(): void {
     if (!this.usingYouTubeStream || !this.currentTrack) return;
     this.clearYtWatchdog();
+    const gen = this.playGeneration;
+    const track = this.currentTrack;
+    const cacheKey = this.getFullTrackCacheKey(track);
+    const prefetched = this.prefetchedStreamMap.get(cacheKey);
     const nextIdx = this.ytCandidateIndex + 1;
-    if (nextIdx < this.ytCandidates.length && this.ytPlayer) {
+    const maxYtAttempts = prefetched?.hasFull ? Math.min(2, this.ytCandidates.length) : this.ytCandidates.length;
+
+    if (nextIdx < maxYtAttempts && this.ytPlayer) {
       this.ytCandidateIndex = nextIdx;
       this.ytHasStartedPlaying = false;
       this.ytPlayer.loadVideoById({ videoId: this.ytCandidates[nextIdx], startSeconds: 0 });
       this.ytPlayer.playVideo();
-      this.armYtWatchdog(this.playGeneration);
+      this.armYtWatchdog(gen);
       return;
     }
 
-    const gen = this.playGeneration;
-    const track = this.currentTrack;
     const triedIds = new Set(this.ytCandidates);
     if (
+      track.id.startsWith('yt_') &&
       this.ytAltSearchedGen !== gen &&
       this.ytPlayer &&
-      track.title &&
-      track.source !== 'catalog' &&
-      track.source !== 'radio' &&
-      track.source !== 'podcast'
+      track.title
     ) {
       this.ytAltSearchedGen = gen;
       const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
@@ -1517,7 +1570,7 @@ class SonoraAudioEngine {
         const fresh = altIds.filter((id) => !triedIds.has(id));
         if (fresh.length > 0) {
           this.ytCandidates = [...this.ytCandidates, ...fresh];
-          this.fullTrackCache.set(this.getFullTrackCacheKey(track), this.ytCandidates);
+          this.fullTrackCache.set(cacheKey, this.ytCandidates);
           this.ytCandidateIndex = triedIds.size;
           this.ytHasStartedPlaying = false;
           this.ytPlayer.loadVideoById({ videoId: fresh[0], startSeconds: 0 });
@@ -1526,14 +1579,14 @@ class SonoraAudioEngine {
           return;
         }
         this.ytFailedGen = gen;
-        this.stopYtOnly();
+        this.stopYtOnly(true);
         void this.playPreviewOrSynth(track, 0, gen);
       });
       return;
     }
 
     this.ytFailedGen = gen;
-    this.stopYtOnly();
+    this.stopYtOnly(true);
     void this.playPreviewOrSynth(track, 0, gen);
   }
 
@@ -1729,17 +1782,7 @@ class SonoraAudioEngine {
       }
 
       if (hasBackendServer()) {
-        const status = await resolveTrackStreamOnServer(
-          ids,
-          track.title,
-          track.artist,
-          expectedDur,
-          track.previewUrl,
-        );
-        this.prefetchedStreamMap.set(this.getFullTrackCacheKey(track), {
-          ...status,
-          videoIds: ids,
-        });
+        await this.resolveServerStreamCached(track, ids);
       } else if (!this.isAndroidNative() && !track.previewUrl) {
         const directUrl = await fetchFallbackAudioUrl(track.title, track.artist);
         if (directUrl) {
@@ -1856,7 +1899,7 @@ class SonoraAudioEngine {
     this.isPlaying = true;
     this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
 
-    const expectedDur = track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined;
+    const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
 
     // Fast synchronous HTMLAudioElement transition for Mobile Web/PWA, radios, podcasts, catalog, and prefetched tracks
     if (!isAndroidNative) {
@@ -2067,28 +2110,19 @@ class SonoraAudioEngine {
           }
         }
 
-        // Foreground web playback: start full YouTube stream immediately without waiting on SoundCloud/ffmpeg
+        // Foreground web playback: start YouTube stream immediately while pre-resolving full server stream in parallel
         if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
+          if (hasBackendServer()) {
+            void this.resolveServerStreamCached(track, videoIds);
+          }
           if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
             return;
           }
         }
 
         if (hasBackendServer()) {
-          const cacheKey = this.getFullTrackCacheKey(track);
-          let resolvedStatus = this.prefetchedStreamMap.get(cacheKey);
-          if (!resolvedStatus) {
-            const serverStatus = await resolveTrackStreamOnServer(
-              videoIds,
-              track.title,
-              track.artist,
-              expectedDur,
-              track.previewUrl,
-            );
-            if (this.playGeneration !== gen || !this.isPlaying) return;
-            resolvedStatus = { ...serverStatus, videoIds };
-            this.prefetchedStreamMap.set(cacheKey, resolvedStatus);
-          }
+          const resolvedStatus = await this.resolveServerStreamCached(track, videoIds);
+          if (this.playGeneration !== gen || !this.isPlaying) return;
 
           if (resolvedStatus.hasFull) {
             const fullUrl = buildTrackStreamUrl({
@@ -2307,20 +2341,9 @@ class SonoraAudioEngine {
 
     if (track.source !== 'radio' && track.source !== 'podcast') {
       if (hasBackendServer()) {
-        const cacheKey = this.getFullTrackCacheKey(track);
-        let status = this.prefetchedStreamMap.get(cacheKey);
-        if (!status) {
-          const resolved = await resolveTrackStreamOnServer(
-            this.ytResumeCandidates,
-            track.title,
-            track.artist,
-            track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
-            track.previewUrl,
-          );
-          if (this.playGeneration !== gen || !this.isPlaying) return;
-          status = { ...resolved, videoIds: this.ytResumeCandidates };
-          this.prefetchedStreamMap.set(cacheKey, status);
-        }
+        const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+        const status = await this.resolveServerStreamCached(track, this.ytResumeCandidates);
+        if (this.playGeneration !== gen || !this.isPlaying) return;
         if (!isNativeApp() && !document.hidden && !status.hasFull && this.ytFailedGen !== gen && this.ytUpgradeAttemptedGen !== gen) {
           this.ytUpgradeAttemptedGen = gen;
           const [ids, player] = await Promise.all([
@@ -2337,7 +2360,7 @@ class SonoraAudioEngine {
             videoIds: this.ytResumeCandidates,
             title: track.title,
             artist: track.artist,
-            durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
+            durationSec: expectedDur,
             mode: status.hasFull ? 'full' : 'fallback',
             fallbackUrl: track.previewUrl,
           });
