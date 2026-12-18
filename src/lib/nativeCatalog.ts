@@ -1805,6 +1805,9 @@ export async function resolveFullTrackNative(
   }
 }
 
+export const NATIVE_VR_USER_AGENT =
+  'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+
 const directAudioUrlCache = new Map<string, { ts: number; url: string }>();
 
 export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<string | null> {
@@ -1826,8 +1829,7 @@ export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<s
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent':
-          'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        'User-Agent': NATIVE_VR_USER_AGENT,
       },
       body: JSON.stringify({
         context: {
@@ -3162,35 +3164,56 @@ export async function fetchNewReleasesNative(
   await Promise.all(
     artistHints.map(async (hint) => {
       const artistName = hint.name;
-      const knownAlbumKeys = new Set(
-        (hint.knownAlbums ?? []).map((a) => normalizeMatchKey(a)).filter((k) => k.length >= 2),
-      );
-      const knownTrackKeys = new Set(
-        (hint.knownTracks ?? [])
-          .map((t) => normalizeMatchKey(cleanLyricsTrackTitle(t) || t))
-          .filter((k) => k.length >= 2),
-      );
+      const knownAlbumKeys = new Set<string>();
+      for (const a of hint.knownAlbums ?? []) {
+        const k1 = normalizeMatchKey(a);
+        const k2 = normalizeMatchKey(stripEditionTags(a));
+        if (k1.length >= 2) knownAlbumKeys.add(k1);
+        if (k2.length >= 2) knownAlbumKeys.add(k2);
+      }
+      const knownTrackKeys = new Set<string>();
+      for (const t of hint.knownTracks ?? []) {
+        const k1 = normalizeMatchKey(t);
+        const k2 = normalizeMatchKey(cleanLyricsTrackTitle(t) || t);
+        if (k1.length >= 2) knownTrackKeys.add(k1);
+        if (k2.length >= 2) knownTrackKeys.add(k2);
+      }
       const knownGenreKeys = new Set(
         (hint.genres ?? []).map((g) => normalizeMatchKey(g)).filter((k) => k.length >= 2),
       );
 
-      // Enrich hints from Spotify Artist ID if available and no album/track hints exist yet
-      if (
-        hint.artistId?.startsWith('sp_ar_') &&
-        knownAlbumKeys.size === 0 &&
-        knownTrackKeys.size === 0
-      ) {
+      // Enrich hints from Spotify Artist ID if available
+      if (hint.artistId?.startsWith('sp_ar_')) {
         const sp = await fetchSpotifyEmbedArtist(hint.artistId.replace(/^sp_ar_/, '')).catch(
           () => null,
         );
         if (sp) {
-          for (const t of sp.tracks.slice(0, 8)) {
-            const k = normalizeMatchKey(cleanLyricsTrackTitle(t.title) || t.title);
-            if (k.length >= 2) knownTrackKeys.add(k);
+          for (const t of sp.tracks.slice(0, 10)) {
+            const k1 = normalizeMatchKey(t.title);
+            const k2 = normalizeMatchKey(cleanLyricsTrackTitle(t.title) || t.title);
+            if (k1.length >= 2) knownTrackKeys.add(k1);
+            if (k2.length >= 2) knownTrackKeys.add(k2);
           }
-          for (const a of sp.albums.slice(0, 8)) {
-            const k = normalizeMatchKey(a.name);
-            if (k.length >= 2) knownAlbumKeys.add(k);
+          for (const a of sp.albums.slice(0, 10)) {
+            const k1 = normalizeMatchKey(a.name);
+            const k2 = normalizeMatchKey(stripEditionTags(a.name));
+            if (k1.length >= 2) knownAlbumKeys.add(k1);
+            if (k2.length >= 2) knownAlbumKeys.add(k2);
+          }
+        }
+      }
+
+      // Enrich hints from YouTube Channel ID if available
+      if (hint.artistId?.startsWith('yt_ar_')) {
+        const ytCatalog = await fetchYouTubeChannelRssCatalog(hint.artistId.replace(/^yt_ar_/, '')).catch(
+          () => null,
+        );
+        if (ytCatalog) {
+          for (const tr of ytCatalog.tracks.slice(0, 10)) {
+            const k1 = normalizeMatchKey(tr.title);
+            const k2 = normalizeMatchKey(cleanLyricsTrackTitle(tr.title) || tr.title);
+            if (k1.length >= 2) knownTrackKeys.add(k1);
+            if (k2.length >= 2) knownTrackKeys.add(k2);
           }
         }
       }
@@ -3222,7 +3245,7 @@ export async function fetchNewReleasesNative(
         return picked;
       };
 
-      // 1) Direct Deezer Artist ID lookup (guaranteed zero homonyms)
+      // 1) Direct Deezer Artist ID lookup (guaranteed exact artist, never fall back to homonyms)
       const explicitDzId =
         hint.artistId && /^\d+$/.test(hint.artistId)
           ? hint.artistId
@@ -3242,10 +3265,13 @@ export async function fetchNewReleasesNative(
             signal,
           ),
         ]);
-        if (emitDzAlbums(dzArtist?.name || artistName, dzAlbums?.data ?? []) > 0) return;
+        if (dzArtist?.id && artistNamesMatch(dzArtist.name || artistName, artistName)) {
+          emitDzAlbums(dzArtist.name || artistName, dzAlbums?.data ?? []);
+        }
+        return;
       }
 
-      // 2) Direct iTunes Artist ID lookup (guaranteed zero homonyms)
+      // 2) Direct iTunes Artist ID lookup (guaranteed exact artist, never fall back to homonyms)
       if (hint.artistId?.startsWith('it_ar_')) {
         const itId = hint.artistId.slice(6);
         const itLookup = await fetchItunesJson<{
@@ -3266,90 +3292,127 @@ export async function fetchNewReleasesNative(
           signal,
         );
         const albums = (itLookup?.results ?? [])
-          .filter((r) => r.collectionId && r.collectionName && r.artistName)
+          .filter(
+            (r) =>
+              r.collectionId &&
+              r.collectionName &&
+              r.artistName &&
+              artistNamesMatch(r.artistName, artistName),
+          )
           .sort((a, b) => (b.releaseDate || '').localeCompare(a.releaseDate || ''));
-        if (albums.length > 0) {
-          for (const al of albums.slice(0, 2)) {
-            if (al.primaryGenreName) inferredStyles.add(al.primaryGenreName);
-            const rel = (al.releaseDate || '').slice(0, 10);
-            const yr = rel ? Number(rel.slice(0, 4)) : undefined;
-            pushUnique(followedItems, {
-              id: `it_al_${al.collectionId}`,
+        for (const al of albums.slice(0, 2)) {
+          if (al.primaryGenreName) inferredStyles.add(al.primaryGenreName);
+          const rel = (al.releaseDate || '').slice(0, 10);
+          const yr = rel ? Number(rel.slice(0, 4)) : undefined;
+          pushUnique(followedItems, {
+            id: `it_al_${al.collectionId}`,
+            title: al.collectionName || '',
+            artist: al.artistName || artistName,
+            coverUrl: (al.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
+            releaseDate: rel,
+            year: yr && !Number.isNaN(yr) ? yr : undefined,
+            recordType: classifyReleaseType({
               title: al.collectionName || '',
-              artist: al.artistName || artistName,
-              coverUrl: (al.artworkUrl100 || '').replace('100x100bb', '600x600bb'),
-              releaseDate: rel,
-              year: yr && !Number.isNaN(yr) ? yr : undefined,
-              recordType: classifyReleaseType({
-                title: al.collectionName || '',
-                dzTrackCount: al.trackCount,
-              }),
-              styleLabel: 'Sigues a este artista',
-              sourceType: 'followed',
-            });
-          }
-          return;
+              dzTrackCount: al.trackCount,
+            }),
+            styleLabel: 'Sigues a este artista',
+            sourceType: 'followed',
+          });
         }
+        return;
       }
 
-      // 3) Disambiguated Deezer artist search (check multiple candidates by album/track/genre/popularity)
+      const hasAlbumOrTrackEvidence = knownAlbumKeys.size > 0 || knownTrackKeys.size > 0;
+      const isYoutubeChannelOnly = Boolean(hint.artistId?.startsWith('yt_ar_')) && !hasAlbumOrTrackEvidence;
+      if (isYoutubeChannelOnly) {
+        return;
+      }
+
+      // 3) Strictly disambiguated Deezer artist search (rejects homonyms cleanly)
+      const targetNorm = normalizeMatchKey(artistName);
       const dzSearch = await fetchDeezerJson<{
         data?: Array<{ id?: number; name?: string; nb_fan?: number }>;
-      }>(`https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=12`, 3000, signal);
+      }>(`https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=15`, 3000, signal);
       const matchingCandidates = (dzSearch?.data ?? [])
         .filter((c) => Boolean(c.id && c.name && artistNamesMatch(c.name, artistName)))
-        .sort((a, b) => (b.nb_fan || 0) - (a.nb_fan || 0))
-        .slice(0, 5);
+        .sort((a, b) => {
+          const ae = normalizeMatchKey(a.name || '') === targetNorm ? 1 : 0;
+          const be = normalizeMatchKey(b.name || '') === targetNorm ? 1 : 0;
+          if (ae !== be) return be - ae;
+          return (b.nb_fan || 0) - (a.nb_fan || 0);
+        })
+        .slice(0, 6);
 
       if (matchingCandidates.length > 0) {
         const evaluated = await Promise.all(
           matchingCandidates.map(async (cand) => {
             const [dzAlbums, dzTop] = await Promise.all([
               fetchDeezerJson<{ data?: DzAlbumRow[] }>(
-                `https://api.deezer.com/artist/${cand.id}/albums?limit=25`,
+                `https://api.deezer.com/artist/${cand.id}/albums?limit=40`,
                 3500,
                 signal,
               ),
               knownTrackKeys.size > 0
                 ? fetchDeezerJson<{ data?: Array<{ title?: string }> }>(
-                    `https://api.deezer.com/artist/${cand.id}/top?limit=10`,
+                    `https://api.deezer.com/artist/${cand.id}/top?limit=15`,
                     3000,
                     signal,
                   )
                 : Promise.resolve(null),
             ]);
             const albums = dzAlbums?.data ?? [];
-            let score =
-              normalizeMatchKey(cand.name || '') === normalizeMatchKey(artistName) ? 40 : 10;
-            score += Math.log10(Math.max(10, cand.nb_fan || 0)) * 25;
+            const exactName = normalizeMatchKey(cand.name || '') === targetNorm;
+            let albumMatches = 0;
+            let trackMatches = 0;
+            let genreMatches = 0;
 
             for (const al of albums) {
-              const alNorm = normalizeMatchKey(al.title || '');
-              if (alNorm && knownAlbumKeys.has(alNorm)) score += 1000;
+              const a1 = normalizeMatchKey(al.title || '');
+              const a2 = normalizeMatchKey(stripEditionTags(al.title || ''));
+              if ((a1 && knownAlbumKeys.has(a1)) || (a2 && knownAlbumKeys.has(a2))) {
+                albumMatches += 1;
+              }
               const styleName = al.genre_id ? DEEZER_GENRE_STYLE[al.genre_id] : undefined;
               if (styleName && knownGenreKeys.size > 0) {
                 const stNorm = normalizeMatchKey(styleName);
                 for (const kg of knownGenreKeys) {
-                  if (kg.includes(stNorm) || stNorm.includes(kg)) score += 250;
+                  if (kg.includes(stNorm) || stNorm.includes(kg)) {
+                    genreMatches += 1;
+                    break;
+                  }
                 }
               }
             }
             for (const tr of dzTop?.data ?? []) {
-              const trNorm = normalizeMatchKey(cleanLyricsTrackTitle(tr.title || '') || tr.title || '');
-              if (trNorm && knownTrackKeys.has(trNorm)) score += 1000;
+              const t1 = normalizeMatchKey(tr.title || '');
+              const t2 = normalizeMatchKey(cleanLyricsTrackTitle(tr.title || '') || tr.title || '');
+              if ((t1 && knownTrackKeys.has(t1)) || (t2 && knownTrackKeys.has(t2))) {
+                trackMatches += 1;
+              }
             }
+
+            const verified = hasAlbumOrTrackEvidence
+              ? albumMatches > 0 || trackMatches > 0
+              : knownGenreKeys.size > 0
+                ? genreMatches > 0 && exactName
+                : exactName && matchingCandidates.length === 1;
+
+            let score = (albumMatches + trackMatches) * 1000 + genreMatches * 250;
+            if (exactName) score += 40;
+            score += Math.log10(Math.max(10, cand.nb_fan || 0)) * 25;
             if (albums.length === 0) score -= 500;
-            return { cand, albums, score };
+            return { cand, albums, score, verified };
           }),
         );
-        evaluated.sort((a, b) => b.score - a.score);
-        const best = evaluated[0];
-        if (best && best.albums.length > 0) {
-          if (emitDzAlbums(best.cand.name || artistName, best.albums) > 0) return;
+        const verifiedDz = evaluated
+          .filter((e) => e.verified && e.albums.length > 0)
+          .sort((a, b) => b.score - a.score);
+        if (verifiedDz[0]) {
+          if (emitDzAlbums(verifiedDz[0].cand.name || artistName, verifiedDz[0].albums) > 0) return;
         }
       }
 
-      // 4) iTunes fallback grouped strictly by artistId (never mix homonym artists!)
+      // 4) Strict iTunes fallback grouped by artistId (zero homonyms allowed!)
       const it = await fetchItunesJson<{
         results?: Array<{
           artistId?: number;
@@ -3364,7 +3427,7 @@ export async function fetchNewReleasesNative(
       }>(
         `https://itunes.apple.com/search?term=${encodeURIComponent(
           artistName,
-        )}&entity=album&attribute=artistTerm&country=es&limit=25`,
+        )}&entity=album&attribute=artistTerm&country=es&limit=30`,
         3200,
         signal,
       );
@@ -3386,25 +3449,74 @@ export async function fetchNewReleasesNative(
         bucket.push(r);
         byItArtist.set(r.artistId, bucket);
       }
+      if (byItArtist.size === 0) return;
+
+      const itTrackMatchByArtistId = new Map<number, number>();
+      if (knownTrackKeys.size > 0) {
+        const candidateItIds = Array.from(byItArtist.entries())
+          .sort((a, b) => b[1].length - a[1].length)
+          .slice(0, 3)
+          .map(([id]) => id);
+        await Promise.all(
+          candidateItIds.map(async (itAid) => {
+            const songLookup = await fetchItunesJson<{
+              results?: Array<{ trackName?: string; wrapperType?: string }>;
+            }>(
+              `https://itunes.apple.com/lookup?id=${itAid}&entity=song&country=es&limit=15`,
+              2600,
+              signal,
+            );
+            let tm = 0;
+            for (const row of songLookup?.results ?? []) {
+              if (!row.trackName) continue;
+              const t1 = normalizeMatchKey(row.trackName);
+              const t2 = normalizeMatchKey(cleanLyricsTrackTitle(row.trackName) || row.trackName);
+              if ((t1 && knownTrackKeys.has(t1)) || (t2 && knownTrackKeys.has(t2))) tm += 1;
+            }
+            itTrackMatchByArtistId.set(itAid, tm);
+          }),
+        );
+      }
+
       let bestItGroup: Array<NonNullable<NonNullable<typeof it>['results']>[number]> = [];
       let bestItScore = -Infinity;
-      for (const group of byItArtist.values()) {
-        let s = group.length * 15;
+      for (const [itAid, group] of byItArtist.entries()) {
+        const sampleArtist = group[0]?.artistName || '';
+        const exactName = normalizeMatchKey(sampleArtist) === targetNorm;
+        let albumMatches = 0;
+        let genreMatches = 0;
         for (const al of group) {
-          const alNorm = normalizeMatchKey(al.collectionName || '');
-          if (alNorm && knownAlbumKeys.has(alNorm)) s += 1000;
+          const a1 = normalizeMatchKey(al.collectionName || '');
+          const a2 = normalizeMatchKey(stripEditionTags(al.collectionName || ''));
+          if ((a1 && knownAlbumKeys.has(a1)) || (a2 && knownAlbumKeys.has(a2))) {
+            albumMatches += 1;
+          }
           const gNorm = normalizeMatchKey(al.primaryGenreName || '');
           if (gNorm && knownGenreKeys.size > 0) {
             for (const kg of knownGenreKeys) {
-              if (kg.includes(gNorm) || gNorm.includes(kg)) s += 250;
+              if (kg.includes(gNorm) || gNorm.includes(kg)) {
+                genreMatches += 1;
+                break;
+              }
             }
           }
         }
+        const trackMatches = itTrackMatchByArtistId.get(itAid) || 0;
+        const verified = hasAlbumOrTrackEvidence
+          ? albumMatches > 0 || trackMatches > 0
+          : knownGenreKeys.size > 0
+            ? genreMatches > 0 && exactName
+            : exactName && byItArtist.size === 1 && matchingCandidates.length <= 1;
+
+        if (!verified) continue;
+        const s = (albumMatches + trackMatches) * 1000 + genreMatches * 250 + group.length * 15;
         if (s > bestItScore) {
           bestItScore = s;
           bestItGroup = group;
         }
       }
+      if (bestItGroup.length === 0) return;
+
       const itSorted = [...bestItGroup].sort((a, b) =>
         (b.releaseDate || '').localeCompare(a.releaseDate || ''),
       );
@@ -3429,6 +3541,9 @@ export async function fetchNewReleasesNative(
       }
     }),
   );
+
+  const isHomonymOfFollowed = (itemArtist: string): boolean =>
+    artistHints.some((h) => artistNamesMatch(itemArtist, h.name));
 
   const activeStyleSeeds = Array.from(inferredStyles).slice(0, 4);
   if (activeStyleSeeds.length === 0) activeStyleSeeds.push('Rock', 'Pop', 'Indie', 'Latino');
@@ -3461,6 +3576,7 @@ export async function fetchNewReleasesNative(
         .filter((r) => {
           if (!r.collectionId || !r.collectionName || !r.artistName) return false;
           if (/various artists|varios artistas/i.test(r.artistName)) return false;
+          if (isHomonymOfFollowed(r.artistName)) return false;
           const yr = Number((r.releaseDate || '').slice(0, 4));
           return !Number.isNaN(yr) && yr >= currentYear - 2;
         })
@@ -3500,6 +3616,7 @@ export async function fetchNewReleasesNative(
         .filter((e) => {
           const artist = e['im:artist']?.label || '';
           if (/varios artistas|various artists/i.test(artist)) return false;
+          if (isHomonymOfFollowed(artist)) return false;
           const yr = Number((e['im:releaseDate']?.label || '').slice(0, 4));
           return !Number.isNaN(yr) && yr >= currentYear - 1;
         })
@@ -3532,7 +3649,7 @@ export async function fetchNewReleasesNative(
   followedItems.sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
   styleItems.sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
   const items = [...followedItems, ...styleItems].slice(0, 18);
-  if (items.length > 0) newReleasesCache.set(cacheKey, { ts: Date.now(), items });
+  newReleasesCache.set(cacheKey, { ts: Date.now(), items });
   return items;
 }
 

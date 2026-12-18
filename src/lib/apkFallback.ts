@@ -19,6 +19,7 @@ import {
   fetchPodcastDetailNative,
   fetchRecommendedStylesNative,
   importSpotifyNative,
+  NATIVE_VR_USER_AGENT,
   resolveFullTrackNative,
   resolveNativeDirectAudioUrl,
   searchCatalogNative,
@@ -31,6 +32,7 @@ import {
   type SearchPlaylistResult,
 } from './nativeCatalog';
 
+export { NATIVE_VR_USER_AGENT };
 export type {
   ArtistReleaseHint,
   ImportedPlaylistPayload,
