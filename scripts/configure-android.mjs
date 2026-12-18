@@ -43,8 +43,14 @@ if (fs.existsSync(manifestPath)) {
             android:name=".SonoraMediaService"
             android:enabled="true"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="mediaPlayback" />
     </application>`,
+    );
+  } else if (!manifest.includes('android:stopWithTask')) {
+    manifest = manifest.replace(
+      'android:name=".SonoraMediaService"',
+      'android:name=".SonoraMediaService"\n            android:stopWithTask="false"',
     );
   }
 
@@ -52,7 +58,7 @@ if (fs.existsSync(manifestPath)) {
   console.log('Updated AndroidManifest.xml');
 }
 
-// 2. Copy Sonora icon PNGs into Android launcher mipmap directories
+// 2. Copy Sonora icon PNGs into Android launcher mipmap directories & monochrome notification icon
 const resDir = path.join(androidRoot, 'app', 'src', 'main', 'res');
 const icon512 = path.resolve('public', 'pwa-512x512.png');
 const icon192 = path.resolve('public', 'pwa-192x192.png');
@@ -78,7 +84,23 @@ if (fs.existsSync(resDir) && fs.existsSync(icon512) && fs.existsSync(icon192)) {
     fs.copyFileSync(squareSrc, path.join(targetDir, 'ic_launcher.png'));
     fs.copyFileSync(roundSrc, path.join(targetDir, 'ic_launcher_round.png'));
   }
-  console.log('Copied Sonora launcher icons into Android mipmap folders');
+
+  const drawableDir = path.join(resDir, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  const statIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
+</vector>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'ic_stat_sonora.xml'), statIconXml, 'utf8');
+  console.log('Copied Sonora launcher icons and notification drawable');
 }
 
 // 3. Configure pure black dark theme & system bars in styles.xml (prevents white bars in light mode / Android 15)
@@ -111,7 +133,7 @@ if (fs.existsSync(stylesPath)) {
   console.log('Updated Android styles.xml dark theme & black system bar colors');
 }
 
-// 4. Configure consistent signing keystore & auto-incrementing versionCode in android/app/build.gradle
+// 4. Configure Media3 ExoPlayer dependencies, consistent signing keystore & auto-incrementing versionCode in android/app/build.gradle
 const appBuildGradlePath = path.join(androidRoot, 'app', 'build.gradle');
 const keystoreSrc = path.resolve('scripts', 'sonora-debug.keystore');
 if (fs.existsSync(appBuildGradlePath)) {
@@ -122,6 +144,17 @@ if (fs.existsSync(appBuildGradlePath)) {
 
   gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
   gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
+
+  if (!gradle.includes('androidx.media3:media3-exoplayer')) {
+    gradle = gradle.replace(
+      'dependencies {',
+      `dependencies {
+    implementation "androidx.media3:media3-exoplayer:1.5.1"
+    implementation "androidx.media3:media3-exoplayer-hls:1.5.1"
+    implementation "androidx.media3:media3-exoplayer-dash:1.5.1"
+    implementation "androidx.media3:media3-datasource:1.5.1"`,
+    );
+  }
 
   if (fs.existsSync(keystoreSrc)) {
     const keystoreDest = path.join(androidRoot, 'app', 'sonora-debug.keystore');
@@ -144,10 +177,10 @@ if (fs.existsSync(appBuildGradlePath)) {
   }
 
   fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
-  console.log(`Configured build.gradle (versionCode=${versionCode}, consistent signing keystore)`);
+  console.log(`Configured build.gradle (Media3 ExoPlayer, versionCode=${versionCode}, consistent signing keystore)`);
 }
 
-// 5. Add SonoraMediaService.java (native MediaPlayer + AudioFocus + MediaSession) & MainActivity.java
+// 5. Add SonoraMediaService.java (Media3 ExoPlayer + AudioFocus + MediaSession + next-track queue) & MainActivity.java
 function walkDir(dir) {
   const out = [];
   if (!fs.existsSync(dir)) return out;
@@ -177,12 +210,10 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
-import android.media.AudioManager;
 import android.media.MediaMetadata;
-import android.media.MediaPlayer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
@@ -190,13 +221,24 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import java.lang.ref.WeakReference;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class SonoraMediaService extends Service {
     public static final String ACTION_PLAY_URL = "com.sonora.music.action.PLAY_URL";
+    public static final String ACTION_PREPARE = "com.sonora.music.action.PREPARE";
     public static final String ACTION_PAUSE = "com.sonora.music.action.PAUSE";
     public static final String ACTION_RESUME = "com.sonora.music.action.RESUME";
     public static final String ACTION_SEEK = "com.sonora.music.action.SEEK";
@@ -214,6 +256,7 @@ public class SonoraMediaService extends Service {
     public static final String EXTRA_START_SEC = "startSec";
     public static final String EXTRA_VOLUME = "volume";
     public static final String EXTRA_MUTED = "muted";
+    public static final String EXTRA_IS_LIVE = "isLive";
     public static final String EXTRA_GENERATION = "generation";
     public static final String EXTRA_SEEK_SEC = "seekSec";
 
@@ -234,29 +277,38 @@ public class SonoraMediaService extends Service {
     private static volatile long activeGeneration = 0L;
     private static volatile long endedGeneration = 0L;
     private static volatile long errorGeneration = 0L;
-    private static volatile int cachedDurationMs = 0;
-    private static volatile int cachedPositionMs = 0;
+    private static volatile long cachedDurationMs = 0L;
+    private static volatile long cachedPositionMs = 0L;
+    private static volatile String autoTrackId = "";
+    private static volatile long autoTrackGen = 0L;
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest;
     private MediaSession mediaSession;
-    private MediaPlayer mediaPlayer;
+    private ExoPlayer exoPlayer;
+    private Bitmap cachedLargeIcon;
 
     private String currentTitle = "Sonora";
     private String currentArtist = "";
+    private volatile String currentUserAgent = "";
     private float currentVolume = 0.78f;
     private boolean currentMuted = false;
-    private boolean pausedByAudioFocus = false;
+    private boolean currentIsLive = false;
+    private boolean readyNotifiedForGen = false;
+
+    private String queuedNextUrl = "";
+    private String queuedNextUa = "";
+    private String queuedNextTitle = "";
+    private String queuedNextArtist = "";
+    private String queuedNextTrackId = "";
 
     public static long nextGeneration() {
         long g = GEN_COUNTER.incrementAndGet();
         activeGeneration = g;
         endedGeneration = 0L;
         errorGeneration = 0L;
-        cachedDurationMs = 0;
-        cachedPositionMs = 0;
+        cachedDurationMs = 0L;
+        cachedPositionMs = 0L;
         nativePrepared = false;
         return g;
     }
@@ -289,28 +341,40 @@ public class SonoraMediaService extends Service {
         return errorGeneration;
     }
 
-    public static int getDurationMs() {
+    public static String getAutoTrackId() {
+        return autoTrackId;
+    }
+
+    public static long getAutoTrackGen() {
+        return autoTrackGen;
+    }
+
+    public static long getDurationMs() {
         SonoraMediaService inst = activeInstance;
-        if (inst != null && inst.mediaPlayer != null && nativePrepared) {
+        if (inst != null && inst.exoPlayer != null && nativePrepared) {
             try {
-                int d = inst.mediaPlayer.getDuration();
-                if (d > 0) cachedDurationMs = d;
+                long d = inst.exoPlayer.getDuration();
+                if (d != C.TIME_UNSET && d > 0) cachedDurationMs = d;
             } catch (Exception ignored) {
             }
         }
         return cachedDurationMs;
     }
 
-    public static int getPositionMs() {
+    public static long getPositionMs() {
         SonoraMediaService inst = activeInstance;
-        if (inst != null && inst.mediaPlayer != null && nativePrepared) {
+        if (inst != null && inst.exoPlayer != null && nativePrepared) {
             try {
-                int p = inst.mediaPlayer.getCurrentPosition();
+                long p = inst.exoPlayer.getCurrentPosition();
                 if (p >= 0) cachedPositionMs = p;
             } catch (Exception ignored) {
             }
         }
         return cachedPositionMs;
+    }
+
+    public static SonoraMediaService getInstance() {
+        return activeInstance;
     }
 
     private static void notifyEvent(String type, long gen, String extra) {
@@ -321,58 +385,158 @@ public class SonoraMediaService extends Service {
         }
     }
 
-    private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            if (nativePlayerActive && mediaPlayer != null && nativePrepared && isPlayerPlayingSafe()) {
-                pausedByAudioFocus = true;
-                pauseMediaPlayerInternal(false);
+    private void ensureExoPlayer() {
+        if (exoPlayer != null) return;
+        DataSource.Factory httpFactory = () -> {
+            String ua = currentUserAgent;
+            DefaultHttpDataSource.Factory factory = new DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(12000)
+                .setReadTimeoutMs(15000);
+            if (ua != null && !ua.trim().isEmpty()) {
+                factory.setUserAgent(ua.trim());
+            } else {
+                factory.setUserAgent("Sonora/1.1 (Linux; Android)");
             }
-        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            if (mediaPlayer != null && nativePrepared && !currentMuted) {
-                try {
-                    float duckVol = Math.max(0.08f, currentVolume * 0.25f);
-                    mediaPlayer.setVolume(duckVol, duckVol);
-                } catch (Exception ignored) {
-                }
-            }
-        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-            if (mediaPlayer != null && nativePrepared) {
-                applyVolumeToPlayer();
-                if (pausedByAudioFocus) {
-                    pausedByAudioFocus = false;
-                    resumeMediaPlayerInternal(true);
-                }
-            }
-        } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-            pausedByAudioFocus = false;
-            if (nativePlayerActive && mediaPlayer != null && nativePrepared) {
-                pauseMediaPlayerInternal(true);
-            }
-        }
-    };
+            return factory.createDataSource();
+        };
+        DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(getApplicationContext(), httpFactory);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
 
-    private boolean isPlayerPlayingSafe() {
-        try {
-            return mediaPlayer != null && mediaPlayer.isPlaying();
-        } catch (Exception ignored) {
-            return false;
-        }
+        exoPlayer = new ExoPlayer.Builder(getApplicationContext())
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build();
+
+        AudioAttributes audioAttrs = new AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build();
+        exoPlayer.setAudioAttributes(audioAttrs, true);
+        exoPlayer.setHandleAudioBecomingNoisy(true);
+        exoPlayer.setWakeMode(C.WAKE_MODE_NETWORK);
+
+        exoPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (!nativePlayerActive) return;
+                final long myGen = activeGeneration;
+                if (playbackState == Player.STATE_BUFFERING) {
+                    updateMediaSessionState(PlaybackState.STATE_BUFFERING, getPositionMs());
+                } else if (playbackState == Player.STATE_READY) {
+                    nativePrepared = true;
+                    long d = exoPlayer.getDuration();
+                    if (d != C.TIME_UNSET && d > 0) {
+                        cachedDurationMs = d;
+                    }
+                    long pos = Math.max(0L, exoPlayer.getCurrentPosition());
+                    cachedPositionMs = pos;
+                    boolean playingNow = exoPlayer.getPlayWhenReady();
+                    activePlaying = playingNow;
+                    updateMediaSessionState(
+                        playingNow ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        pos
+                    );
+                    refreshNotification(playingNow);
+                    if (!readyNotifiedForGen) {
+                        readyNotifiedForGen = true;
+                        double durSec = cachedDurationMs > 0 ? cachedDurationMs / 1000.0 : 0.0;
+                        notifyEvent("ready", myGen, String.valueOf(durSec));
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    if (currentIsLive) {
+                        return;
+                    }
+                    nativePrepared = false;
+                    if (queuedNextUrl != null && !queuedNextUrl.isEmpty()) {
+                        String nextUrl = queuedNextUrl;
+                        String nextUa = queuedNextUa;
+                        String nextTitle = queuedNextTitle;
+                        String nextArtist = queuedNextArtist;
+                        String nextTrackId = queuedNextTrackId;
+                        clearNextTrackInternal();
+
+                        long newGen = nextGeneration();
+                        autoTrackId = nextTrackId != null ? nextTrackId : "";
+                        autoTrackGen = newGen;
+                        currentTitle = nextTitle != null && !nextTitle.isEmpty() ? nextTitle : "Sonora";
+                        currentArtist = nextArtist != null ? nextArtist : "";
+                        currentIsLive = false;
+                        activePlaying = true;
+                        nativePlayerActive = true;
+                        readyNotifiedForGen = false;
+
+                        acquireLocks();
+                        promoteForeground(true);
+                        updateMediaSessionState(PlaybackState.STATE_BUFFERING, 0L);
+                        playMediaItemOnExo(nextUrl, nextUa, 0.0, false, newGen);
+                        notifyEvent("next_started", newGen, nextTrackId != null ? nextTrackId : "");
+                    } else {
+                        if (cachedDurationMs > 0) cachedPositionMs = cachedDurationMs;
+                        endedGeneration = myGen;
+                        activePlaying = false;
+                        updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
+                        refreshNotification(false);
+                        notifyEvent("ended", myGen, null);
+                    }
+                }
+            }
+
+            @Override
+            public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                if (!nativePlayerActive) return;
+                if (
+                    !playWhenReady
+                        && (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                            || reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+                ) {
+                    activePlaying = false;
+                    cachedPositionMs = getPositionMs();
+                    updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
+                    refreshNotification(false);
+                    notifyEvent("remote_pause", activeGeneration, null);
+                } else if (
+                    playWhenReady
+                        && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                ) {
+                    activePlaying = true;
+                    promoteForeground(true);
+                    updateMediaSessionState(PlaybackState.STATE_PLAYING, getPositionMs());
+                    notifyEvent("remote_play", activeGeneration, null);
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                if (!nativePlayerActive) return;
+                final long myGen = activeGeneration;
+                nativePrepared = false;
+                nativePlayerActive = false;
+                errorGeneration = myGen;
+                String msg = error != null ? error.getErrorCodeName() : "exo_error";
+                notifyEvent("error", myGen, "exo_" + msg);
+            }
+        });
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        try {
+            cachedLargeIcon = BitmapFactory.decodeResource(getResources(), getApplicationInfo().icon);
+        } catch (Exception ignored) {
+        }
         createNotificationChannel();
         initMediaSession();
+        ensureExoPlayer();
         acquireLocks();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            return START_STICKY;
+            stopSelf();
+            return START_NOT_STICKY;
         }
         String action = intent.getAction();
         if (action == null) action = ACTION_UPDATE;
@@ -386,46 +550,23 @@ public class SonoraMediaService extends Service {
                 double startSec = intent.getDoubleExtra(EXTRA_START_SEC, 0.0);
                 float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
                 boolean muted = intent.getBooleanExtra(EXTRA_MUTED, currentMuted);
+                boolean isLive = intent.getBooleanExtra(EXTRA_IS_LIVE, false);
                 long gen = intent.getLongExtra(EXTRA_GENERATION, activeGeneration);
-
-                if (t != null && !t.trim().isEmpty()) currentTitle = t.trim();
-                else currentTitle = "Sonora";
-                currentArtist = a != null ? a.trim() : "";
-                currentVolume = Math.max(0f, Math.min(1f, vol));
-                currentMuted = muted;
-                pausedByAudioFocus = false;
-                activeGeneration = gen;
-                activePlaying = true;
-                nativePlayerActive = true;
-
-                promoteForeground(true);
-                requestAudioFocus();
-                updateMediaSessionState(PlaybackState.STATE_BUFFERING, Math.round(startSec * 1000.0));
-                startNativeMediaPlayer(url, ua, startSec, gen);
+                playUrlInternal(url, ua, t, a, startSec, vol, muted, isLive, gen);
+                break;
+            }
+            case ACTION_PREPARE: {
+                String t = intent.getStringExtra(EXTRA_TITLE);
+                String a = intent.getStringExtra(EXTRA_ARTIST);
+                preparePlayingInternal(t, a);
                 break;
             }
             case ACTION_PAUSE: {
-                pausedByAudioFocus = false;
-                if (nativePlayerActive && mediaPlayer != null) {
-                    pauseMediaPlayerInternal(false);
-                } else {
-                    activePlaying = false;
-                    updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
-                    refreshNotification(false);
-                }
+                pauseMediaPlayerInternal(false);
                 break;
             }
             case ACTION_RESUME: {
-                pausedByAudioFocus = false;
-                acquireLocks();
-                requestAudioFocus();
-                if (nativePlayerActive && mediaPlayer != null) {
-                    resumeMediaPlayerInternal(false);
-                } else {
-                    activePlaying = true;
-                    promoteForeground(true);
-                    updateMediaSessionState(PlaybackState.STATE_PLAYING, cachedPositionMs);
-                }
+                resumeMediaPlayerInternal(false);
                 break;
             }
             case ACTION_SEEK: {
@@ -434,15 +575,13 @@ public class SonoraMediaService extends Service {
                 break;
             }
             case ACTION_SET_VOLUME: {
-                currentVolume = Math.max(0f, Math.min(1f, intent.getFloatExtra(EXTRA_VOLUME, currentVolume)));
-                currentMuted = intent.getBooleanExtra(EXTRA_MUTED, currentMuted);
-                applyVolumeToPlayer();
+                float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
+                boolean muted = intent.getBooleanExtra(EXTRA_MUTED, currentMuted);
+                setVolumeInternal(vol, muted);
                 break;
             }
             case ACTION_STOP_NATIVE: {
-                releaseMediaPlayer();
-                nativePlayerActive = false;
-                nativePrepared = false;
+                stopNativeAudioInternal();
                 break;
             }
             case ACTION_NOTIF_PREV: {
@@ -455,23 +594,9 @@ public class SonoraMediaService extends Service {
             }
             case ACTION_NOTIF_PLAY_PAUSE: {
                 if (activePlaying) {
-                    if (nativePlayerActive && mediaPlayer != null) {
-                        pauseMediaPlayerInternal(true);
-                    } else {
-                        activePlaying = false;
-                        updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
-                        refreshNotification(false);
-                        notifyEvent("remote_pause", activeGeneration, null);
-                    }
+                    pauseMediaPlayerInternal(true);
                 } else {
-                    if (nativePlayerActive && mediaPlayer != null) {
-                        resumeMediaPlayerInternal(true);
-                    } else {
-                        activePlaying = true;
-                        promoteForeground(true);
-                        updateMediaSessionState(PlaybackState.STATE_PLAYING, cachedPositionMs);
-                        notifyEvent("remote_play", activeGeneration, null);
-                    }
+                    resumeMediaPlayerInternal(true);
                 }
                 break;
             }
@@ -479,118 +604,107 @@ public class SonoraMediaService extends Service {
             default: {
                 String t = intent.getStringExtra(EXTRA_TITLE);
                 String a = intent.getStringExtra(EXTRA_ARTIST);
-                if (t != null && !t.trim().isEmpty()) currentTitle = t.trim();
-                if (a != null) currentArtist = a.trim();
-                activePlaying = true;
-                releaseMediaPlayer();
-                nativePlayerActive = false;
-                promoteForeground(true);
-                requestAudioFocus();
-                updateMediaSessionState(PlaybackState.STATE_PLAYING, 0L);
+                preparePlayingInternal(t, a);
                 break;
             }
         }
         return START_STICKY;
     }
 
-    private void startNativeMediaPlayer(String url, String ua, double startSec, final long myGen) {
-        releaseMediaPlayer();
+    public void preparePlayingInternal(String title, String artist) {
+        if (title != null && !title.trim().isEmpty()) currentTitle = title.trim();
+        if (artist != null) currentArtist = artist.trim();
+        activePlaying = true;
+        acquireLocks();
+        promoteForeground(true);
+        updateMediaSessionState(PlaybackState.STATE_BUFFERING, 0L);
+    }
+
+    public void playUrlInternal(
+        String url,
+        String ua,
+        String title,
+        String artist,
+        double startSec,
+        float vol,
+        boolean muted,
+        boolean isLive,
+        long gen
+    ) {
+        if (title != null && !title.trim().isEmpty()) currentTitle = title.trim();
+        else currentTitle = "Sonora";
+        currentArtist = artist != null ? artist.trim() : "";
+        currentVolume = Math.max(0f, Math.min(1f, vol));
+        currentMuted = muted;
+        currentIsLive = isLive;
+        activeGeneration = gen;
+        activePlaying = true;
+        nativePlayerActive = true;
+        nativePrepared = false;
+        readyNotifiedForGen = false;
+        cachedDurationMs = 0L;
+        cachedPositionMs = isLive ? 0L : Math.max(0L, Math.round(startSec * 1000.0));
+
+        acquireLocks();
+        promoteForeground(true);
+        updateMediaSessionState(PlaybackState.STATE_BUFFERING, cachedPositionMs);
+        playMediaItemOnExo(url, ua, startSec, isLive, gen);
+    }
+
+    private void playMediaItemOnExo(String url, String ua, double startSec, boolean isLive, final long myGen) {
         if (url == null || url.trim().isEmpty()) {
+            nativePlayerActive = false;
             errorGeneration = myGen;
             notifyEvent("error", myGen, "URL vacia");
             return;
         }
         try {
-            final MediaPlayer mp = new MediaPlayer();
-            mediaPlayer = mp;
-            nativePrepared = false;
-            mp.setAudioAttributes(
-                new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            );
-            mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+            ensureExoPlayer();
+            currentUserAgent = ua != null ? ua.trim() : "";
+            applyVolumeToPlayer();
 
-            Map<String, String> headers = new HashMap<>();
-            if (ua != null && !ua.trim().isEmpty()) {
-                headers.put("User-Agent", ua.trim());
+            String cleanUrl = url.trim();
+            MediaItem.Builder itemBuilder = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
+            String lower = cleanUrl.toLowerCase(Locale.US);
+            if (lower.contains(".m3u8") || lower.contains("hls_playlist") || lower.contains("/manifest/hls")) {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8);
             }
-            if (headers.isEmpty()) {
-                mp.setDataSource(getApplicationContext(), Uri.parse(url));
-            } else {
-                mp.setDataSource(getApplicationContext(), Uri.parse(url), headers);
-            }
-
-            mp.setOnPreparedListener(preparedMp -> {
-                if (preparedMp != mediaPlayer || myGen != activeGeneration) return;
-                nativePrepared = true;
-                int dur = 0;
-                try {
-                    dur = preparedMp.getDuration();
-                } catch (Exception ignored) {
-                }
-                if (dur > 0) cachedDurationMs = dur;
-
-                if (startSec > 0.5 && (dur <= 0 || startSec * 1000.0 < dur - 500.0)) {
-                    try {
-                        preparedMp.seekTo((int) Math.round(startSec * 1000.0));
-                        cachedPositionMs = (int) Math.round(startSec * 1000.0);
-                    } catch (Exception ignored) {
-                    }
-                }
-                applyVolumeToPlayer();
-                if (activePlaying) {
-                    try {
-                        preparedMp.start();
-                    } catch (Exception ignored) {
-                    }
-                    updateMediaSessionState(PlaybackState.STATE_PLAYING, cachedPositionMs);
-                    refreshNotification(true);
-                } else {
-                    updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
-                    refreshNotification(false);
-                }
-                notifyEvent("ready", myGen, String.valueOf(cachedDurationMs > 0 ? cachedDurationMs / 1000.0 : 0.0));
-            });
-
-            mp.setOnCompletionListener(completedMp -> {
-                if (completedMp != mediaPlayer || myGen != activeGeneration) return;
-                nativePrepared = false;
-                if (cachedDurationMs > 0) cachedPositionMs = cachedDurationMs;
-                endedGeneration = myGen;
-                // Keep foreground notification & locks alive while JS queues the next track
-                notifyEvent("ended", myGen, null);
-            });
-
-            mp.setOnErrorListener((errMp, what, extra) -> {
-                if (errMp != mediaPlayer || myGen != activeGeneration) return true;
-                nativePrepared = false;
-                nativePlayerActive = false;
-                errorGeneration = myGen;
-                releaseMediaPlayer();
-                notifyEvent("error", myGen, "media_error_" + what + "_" + extra);
-                return true;
-            });
-
-            mp.prepareAsync();
+            long initialPosMs = (!isLive && startSec > 0.5) ? Math.round(startSec * 1000.0) : C.TIME_UNSET;
+            exoPlayer.setMediaItem(itemBuilder.build(), initialPosMs);
+            exoPlayer.setPlayWhenReady(activePlaying);
+            exoPlayer.prepare();
         } catch (Exception ex) {
             nativePrepared = false;
             nativePlayerActive = false;
             errorGeneration = myGen;
-            releaseMediaPlayer();
             notifyEvent("error", myGen, ex.getMessage());
         }
     }
 
+    public void setNextTrackInternal(String url, String title, String artist, String ua, String trackId) {
+        queuedNextUrl = url != null ? url.trim() : "";
+        queuedNextTitle = title != null ? title.trim() : "";
+        queuedNextArtist = artist != null ? artist.trim() : "";
+        queuedNextUa = ua != null ? ua.trim() : "";
+        queuedNextTrackId = trackId != null ? trackId.trim() : "";
+    }
+
+    public void clearNextTrackInternal() {
+        queuedNextUrl = "";
+        queuedNextTitle = "";
+        queuedNextArtist = "";
+        queuedNextUa = "";
+        queuedNextTrackId = "";
+    }
+
     public void pauseMediaPlayerInternal(boolean notifyJs) {
         activePlaying = false;
-        if (mediaPlayer != null && nativePrepared) {
+        if (exoPlayer != null) {
             try {
-                if (mediaPlayer.isPlaying()) {
-                    cachedPositionMs = Math.max(0, mediaPlayer.getCurrentPosition());
-                    mediaPlayer.pause();
-                }
+                long p = exoPlayer.getCurrentPosition();
+                if (p >= 0) cachedPositionMs = p;
+                exoPlayer.setPlayWhenReady(false);
+                exoPlayer.pause();
             } catch (Exception ignored) {
             }
         }
@@ -603,11 +717,16 @@ public class SonoraMediaService extends Service {
 
     public void resumeMediaPlayerInternal(boolean notifyJs) {
         activePlaying = true;
+        acquireLocks();
         promoteForeground(true);
-        if (mediaPlayer != null && nativePrepared) {
+        if (exoPlayer != null && nativePlayerActive) {
             try {
                 applyVolumeToPlayer();
-                mediaPlayer.start();
+                if (exoPlayer.getPlaybackState() == Player.STATE_IDLE) {
+                    exoPlayer.prepare();
+                }
+                exoPlayer.setPlayWhenReady(true);
+                exoPlayer.play();
             } catch (Exception ignored) {
             }
         }
@@ -619,15 +738,18 @@ public class SonoraMediaService extends Service {
     }
 
     public void seekNativeInternal(double seconds) {
-        int targetMs = Math.max(0, (int) Math.round(seconds * 1000.0));
+        long targetMs = Math.max(0L, Math.round(seconds * 1000.0));
         cachedPositionMs = targetMs;
-        if (mediaPlayer != null && nativePrepared) {
+        if (exoPlayer != null && nativePlayerActive) {
             try {
-                mediaPlayer.seekTo(targetMs);
+                exoPlayer.seekTo(targetMs);
             } catch (Exception ignored) {
             }
         }
-        updateMediaSessionState(activePlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, targetMs);
+        updateMediaSessionState(
+            activePlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+            targetMs
+        );
     }
 
     public void setVolumeInternal(float vol, boolean muted) {
@@ -636,32 +758,37 @@ public class SonoraMediaService extends Service {
         applyVolumeToPlayer();
     }
 
-    public static SonoraMediaService getInstance() {
-        return activeInstance;
+    public void stopNativeAudioInternal() {
+        nativePlayerActive = false;
+        nativePrepared = false;
+        clearNextTrackInternal();
+        if (exoPlayer != null) {
+            try {
+                exoPlayer.stop();
+                exoPlayer.clearMediaItems();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void applyVolumeToPlayer() {
-        if (mediaPlayer == null) return;
+        if (exoPlayer == null) return;
         float v = currentMuted ? 0f : currentVolume;
         try {
-            mediaPlayer.setVolume(v, v);
+            exoPlayer.setVolume(v);
         } catch (Exception ignored) {
         }
     }
 
-    private void releaseMediaPlayer() {
+    private void releaseExoPlayer() {
         nativePrepared = false;
-        if (mediaPlayer != null) {
+        if (exoPlayer != null) {
             try {
-                mediaPlayer.setOnPreparedListener(null);
-                mediaPlayer.setOnCompletionListener(null);
-                mediaPlayer.setOnErrorListener(null);
-                if (mediaPlayer.isPlaying()) mediaPlayer.stop();
-                mediaPlayer.reset();
-                mediaPlayer.release();
+                exoPlayer.stop();
+                exoPlayer.release();
             } catch (Exception ignored) {
             }
-            mediaPlayer = null;
+            exoPlayer = null;
         }
     }
 
@@ -686,31 +813,17 @@ public class SonoraMediaService extends Service {
         mediaSession.setCallback(new MediaSession.Callback() {
             @Override
             public void onPlay() {
-                if (nativePlayerActive && mediaPlayer != null && nativePrepared) {
-                    resumeMediaPlayerInternal(true);
-                } else {
-                    activePlaying = true;
-                    promoteForeground(true);
-                    updateMediaSessionState(PlaybackState.STATE_PLAYING, cachedPositionMs);
-                    notifyEvent("remote_play", activeGeneration, null);
-                }
+                resumeMediaPlayerInternal(true);
             }
 
             @Override
             public void onPause() {
-                if (nativePlayerActive && mediaPlayer != null && nativePrepared) {
-                    pauseMediaPlayerInternal(true);
-                } else {
-                    activePlaying = false;
-                    updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
-                    refreshNotification(false);
-                    notifyEvent("remote_pause", activeGeneration, null);
-                }
+                pauseMediaPlayerInternal(true);
             }
 
             @Override
             public void onStop() {
-                onPause();
+                pauseMediaPlayerInternal(true);
             }
 
             @Override
@@ -760,53 +873,14 @@ public class SonoraMediaService extends Service {
         }
     }
 
-    private void requestAudioFocus() {
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (audioFocusRequest == null) {
-                    audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(
-                            new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        .setOnAudioFocusChangeListener(focusChangeListener)
-                        .build();
-                }
-                audioManager.requestAudioFocus(audioFocusRequest);
-            } else {
-                audioManager.requestAudioFocus(
-                    focusChangeListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                );
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void abandonAudioFocus() {
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
-                audioManager.abandonAudioFocusRequest(audioFocusRequest);
-            } else {
-                audioManager.abandonAudioFocus(focusChangeListener);
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
     @Override
     public void onDestroy() {
         activeInstance = null;
         activePlaying = false;
         nativePlayerActive = false;
         nativePrepared = false;
-        releaseMediaPlayer();
-        abandonAudioFocus();
+        clearNextTrackInternal();
+        releaseExoPlayer();
         if (mediaSession != null) {
             try {
                 mediaSession.setActive(false);
@@ -842,7 +916,10 @@ public class SonoraMediaService extends Service {
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Sonora::PlaybackWifiLock");
+                int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(mode, "Sonora::PlaybackWifiLock");
                 wifiLock.setReferenceCounted(false);
                 wifiLock.acquire();
             }
@@ -900,14 +977,22 @@ public class SonoraMediaService extends Service {
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
 
+        int smallIconRes = getResources().getIdentifier("ic_stat_sonora", "drawable", getPackageName());
+        if (smallIconRes == 0) {
+            smallIconRes = getApplicationInfo().icon;
+        }
         builder
             .setContentTitle(title != null && !title.isEmpty() ? title : "Sonora")
             .setContentText(artist != null && !artist.isEmpty() ? artist : "Sonora")
-            .setSmallIcon(getApplicationInfo().icon)
+            .setSmallIcon(smallIconRes)
             .setContentIntent(contentIntent)
             .setOngoing(playing)
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC);
+
+        if (cachedLargeIcon != null) {
+            builder.setLargeIcon(cachedLargeIcon);
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             builder.addAction(
@@ -1129,32 +1214,87 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
             String userAgent,
             double startSec,
             float volume,
-            boolean muted
+            boolean muted,
+            boolean isLive
         ) {
             final long gen = SonoraMediaService.nextGeneration();
             SonoraMediaService.setPlayingFlag(true);
             runOnUiThread(() -> {
                 ensureNotificationPermission();
-                Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
-                intent.setAction(SonoraMediaService.ACTION_PLAY_URL);
-                intent.putExtra(SonoraMediaService.EXTRA_URL, url != null ? url : "");
-                intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
-                intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
-                intent.putExtra(SonoraMediaService.EXTRA_UA, userAgent != null ? userAgent : "");
-                intent.putExtra(SonoraMediaService.EXTRA_START_SEC, startSec);
-                intent.putExtra(SonoraMediaService.EXTRA_VOLUME, volume);
-                intent.putExtra(SonoraMediaService.EXTRA_MUTED, muted);
-                intent.putExtra(SonoraMediaService.EXTRA_GENERATION, gen);
-                ContextCompat.startForegroundService(MainActivity.this, intent);
+                SonoraMediaService inst = SonoraMediaService.getInstance();
+                if (inst != null) {
+                    inst.playUrlInternal(
+                        url,
+                        userAgent,
+                        title,
+                        artist,
+                        startSec,
+                        volume,
+                        muted,
+                        isLive,
+                        gen
+                    );
+                } else {
+                    Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
+                    intent.setAction(SonoraMediaService.ACTION_PLAY_URL);
+                    intent.putExtra(SonoraMediaService.EXTRA_URL, url != null ? url : "");
+                    intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
+                    intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
+                    intent.putExtra(SonoraMediaService.EXTRA_UA, userAgent != null ? userAgent : "");
+                    intent.putExtra(SonoraMediaService.EXTRA_START_SEC, startSec);
+                    intent.putExtra(SonoraMediaService.EXTRA_VOLUME, volume);
+                    intent.putExtra(SonoraMediaService.EXTRA_MUTED, muted);
+                    intent.putExtra(SonoraMediaService.EXTRA_IS_LIVE, isLive);
+                    intent.putExtra(SonoraMediaService.EXTRA_GENERATION, gen);
+                    ContextCompat.startForegroundService(MainActivity.this, intent);
+                }
             });
             return gen;
+        }
+
+        @JavascriptInterface
+        public void preparePlaying(String title, String artist) {
+            SonoraMediaService.setPlayingFlag(true);
+            runOnUiThread(() -> {
+                ensureNotificationPermission();
+                SonoraMediaService inst = SonoraMediaService.getInstance();
+                if (inst != null) {
+                    inst.preparePlayingInternal(title, artist);
+                } else {
+                    Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
+                    intent.setAction(SonoraMediaService.ACTION_PREPARE);
+                    intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
+                    intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
+                    ContextCompat.startForegroundService(MainActivity.this, intent);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setNextTrack(String url, String title, String artist, String userAgent, String trackId) {
+            runOnUiThread(() -> {
+                SonoraMediaService inst = SonoraMediaService.getInstance();
+                if (inst != null) {
+                    inst.setNextTrackInternal(url, title, artist, userAgent, trackId);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void clearNextTrack() {
+            runOnUiThread(() -> {
+                SonoraMediaService inst = SonoraMediaService.getInstance();
+                if (inst != null) {
+                    inst.clearNextTrackInternal();
+                }
+            });
         }
 
         @JavascriptInterface
         public void pausePlayback() {
             runOnUiThread(() -> {
                 SonoraMediaService inst = SonoraMediaService.getInstance();
-                if (inst != null && SonoraMediaService.isNativeActive()) {
+                if (inst != null) {
                     inst.pauseMediaPlayerInternal(false);
                 } else {
                     Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
@@ -1169,7 +1309,7 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
             runOnUiThread(() -> {
                 ensureNotificationPermission();
                 SonoraMediaService inst = SonoraMediaService.getInstance();
-                if (inst != null && SonoraMediaService.isNativeActive()) {
+                if (inst != null) {
                     inst.resumeMediaPlayerInternal(false);
                 } else {
                     Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
@@ -1185,11 +1325,6 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
                 SonoraMediaService inst = SonoraMediaService.getInstance();
                 if (inst != null) {
                     inst.seekNativeInternal(seconds);
-                } else {
-                    Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
-                    intent.setAction(SonoraMediaService.ACTION_SEEK);
-                    intent.putExtra(SonoraMediaService.EXTRA_SEEK_SEC, seconds);
-                    startService(intent);
                 }
             });
         }
@@ -1200,12 +1335,6 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
                 SonoraMediaService inst = SonoraMediaService.getInstance();
                 if (inst != null) {
                     inst.setVolumeInternal(volume, muted);
-                } else {
-                    Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
-                    intent.setAction(SonoraMediaService.ACTION_SET_VOLUME);
-                    intent.putExtra(SonoraMediaService.EXTRA_VOLUME, volume);
-                    intent.putExtra(SonoraMediaService.EXTRA_MUTED, muted);
-                    startService(intent);
                 }
             });
         }
@@ -1213,9 +1342,10 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
         @JavascriptInterface
         public void stopNativeAudio() {
             runOnUiThread(() -> {
-                Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
-                intent.setAction(SonoraMediaService.ACTION_STOP_NATIVE);
-                startService(intent);
+                SonoraMediaService inst = SonoraMediaService.getInstance();
+                if (inst != null) {
+                    inst.stopNativeAudioInternal();
+                }
             });
         }
 
@@ -1230,6 +1360,8 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
                 obj.put("errorGen", SonoraMediaService.getErrorGeneration());
                 obj.put("positionSec", SonoraMediaService.getPositionMs() / 1000.0);
                 obj.put("durationSec", SonoraMediaService.getDurationMs() / 1000.0);
+                obj.put("autoTrackId", SonoraMediaService.getAutoTrackId());
+                obj.put("autoTrackGen", SonoraMediaService.getAutoTrackGen());
                 return obj.toString();
             } catch (Exception e) {
                 return "{}";
@@ -1240,15 +1372,20 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
         public void setPlaybackState(boolean playing, String title, String artist) {
             SonoraMediaService.setPlayingFlag(playing);
             runOnUiThread(() -> {
+                SonoraMediaService inst = SonoraMediaService.getInstance();
                 if (playing) {
                     ensureNotificationPermission();
-                    Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
-                    intent.setAction(SonoraMediaService.ACTION_UPDATE);
-                    intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
-                    intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
-                    ContextCompat.startForegroundService(MainActivity.this, intent);
-                } else {
-                    stopService(new Intent(MainActivity.this, SonoraMediaService.class));
+                    if (inst != null) {
+                        inst.preparePlayingInternal(title, artist);
+                    } else {
+                        Intent intent = new Intent(MainActivity.this, SonoraMediaService.class);
+                        intent.setAction(SonoraMediaService.ACTION_UPDATE);
+                        intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
+                        intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
+                        ContextCompat.startForegroundService(MainActivity.this, intent);
+                    }
+                } else if (inst != null) {
+                    inst.pauseMediaPlayerInternal(false);
                 }
             });
         }
@@ -1256,5 +1393,5 @@ public class MainActivity extends BridgeActivity implements SonoraMediaService.M
 }
 `;
   fs.writeFileSync(mainActivity, mainActivityCode, 'utf8');
-  console.log('Configured MainActivity.java and SonoraMediaService.java');
+  console.log('Configured MainActivity.java and SonoraMediaService.java (Media3 ExoPlayer)');
 }
