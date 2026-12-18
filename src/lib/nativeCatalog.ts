@@ -1514,7 +1514,11 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return false;
   try {
     const res = await httpRequestText(`https://www.youtube.com/embed/${encodeURIComponent(videoId)}`, {
-      headers: { 'User-Agent': UA_HEADER, 'Accept-Language': 'es-ES,es;q=0.9' },
+      headers: {
+        'User-Agent': UA_HEADER,
+        'Accept-Language': 'es-ES,es;q=0.9',
+        Referer: 'https://www.google.com/',
+      },
       timeoutMs: 2500,
     });
     if (!res.ok) return false;
@@ -1547,9 +1551,11 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
         const eprRaw = cfg.PLAYER_VARS?.embedded_player_response;
         if (eprRaw) {
           const epr = JSON.parse(eprRaw) as {
-            previewPlayabilityStatus?: { status?: string };
+            previewPlayabilityStatus?: { status?: string; playableInEmbed?: boolean };
           };
           const status = epr.previewPlayabilityStatus?.status;
+          const playableInEmbed = epr.previewPlayabilityStatus?.playableInEmbed;
+          if (playableInEmbed === false) return false;
           if (status) return status === 'OK';
         }
       }
@@ -1637,7 +1643,16 @@ export async function resolveFullTrackNative(
     ) {
       score += 26;
     } else {
-      score -= 15;
+      const wantTokens = targetTitleNorm.split(/\s+/).filter((t) => t.length >= 2);
+      const candTokens = new Set(cleanCandNorm.split(/\s+/));
+      const overlap = wantTokens.filter((t) => candTokens.has(t)).length;
+      if (wantTokens.length > 0 && overlap === wantTokens.length) {
+        score += 22;
+      } else if (wantTokens.length >= 2 && overlap >= Math.ceil(wantTokens.length * 0.6)) {
+        score += 8;
+      } else {
+        score -= 75;
+      }
     }
 
     if (targetArtistNorm) {
@@ -1651,13 +1666,16 @@ export async function resolveFullTrackNative(
         score -= 12;
       }
       if (candChannelNorm.endsWith('topic') || candChannelNorm.includes(`${targetArtistNorm} topic`)) {
+        score += 22;
+      }
+      if (/\b(official audio|audio oficial|topic)\b/i.test(normCandFull)) {
         score += 12;
       }
     }
 
     if (cand.durationSec) {
-      if (cand.durationSec < 45) {
-        score -= 70;
+      if (cand.durationSec < 50 && (!expectedDuration || expectedDuration >= 50)) {
+        score -= 200;
       } else if (expectedDuration > 45) {
         const diff = Math.abs(cand.durationSec - expectedDuration);
         if (diff <= 8) score += 32;
@@ -1736,7 +1754,9 @@ export async function resolveFullTrackNative(
       -999,
     );
 
-    if (candidatesById.size === 0 || bestYtmScore < 55) {
+    const matchingYtmCount = Array.from(candidatesById.values()).filter((c) => c.score >= 45).length;
+
+    if (candidatesById.size === 0 || bestYtmScore < 55 || matchingYtmCount < 2) {
       const ytRes = await httpRequestText(
         `https://www.youtube.com/results?search_query=${encodeURIComponent(`${searchQuery} audio`)}`,
         {
@@ -2003,7 +2023,17 @@ function matchesNativeSoundCloudTitle(
   const itemNorm = normalizeMatchKey(cleanLyricsTrackTitle(itemRawTitle) || itemRawTitle);
   if (!wantNorm || !itemNorm) return { matched: false, exact: false };
   if (itemNorm === wantNorm) return { matched: true, exact: true };
-  if (itemNorm.length > wantNorm.length * 2.4 + 24 && !hasExpectedDuration) {
+
+  // Also test dash-separated segments (e.g., "Bad Bunny, Benito A. Martinez Ocasio - MONACO")
+  const dashSegments = itemRawTitle
+    .split(/\s+[-–—]\s+/)
+    .map((seg) => normalizeMatchKey(cleanLyricsTrackTitle(seg) || seg))
+    .filter(Boolean);
+  if (dashSegments.some((seg) => seg === wantNorm)) {
+    return { matched: true, exact: true };
+  }
+
+  if (itemNorm.length > wantNorm.length * 2.4 + 36 && !hasExpectedDuration) {
     return { matched: false, exact: false };
   }
   const wantTokens = wantNorm
@@ -2016,7 +2046,7 @@ function matchesNativeSoundCloudTitle(
   }
   if (
     wantNorm.length >= 3 &&
-    itemNorm.length <= wantNorm.length * 2.2 + 20 &&
+    itemNorm.length <= wantNorm.length * 2.4 + 36 &&
     itemNorm.includes(wantNorm)
   ) {
     return { matched: true, exact: false };
@@ -2025,7 +2055,38 @@ function matchesNativeSoundCloudTitle(
   if (coreTokens.length >= 2 && coreTokens.every((t) => itemTokenSet.has(t))) {
     return { matched: true, exact: false };
   }
+  if (
+    coreTokens.length === 1 &&
+    coreTokens[0].length >= 4 &&
+    itemTokenSet.has(coreTokens[0]) &&
+    (hasExpectedDuration || itemNorm.length <= 75)
+  ) {
+    return { matched: true, exact: false };
+  }
   return { matched: false, exact: false };
+}
+
+function stripEditorialBracketsNative(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[【\[《(][^】\]》)]*[】\]》)]/g, ' ')
+    .replace(/#\S+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasUnwantedNativeFullVariant(wantTitle: string, candidateRawTitle: string): boolean {
+  if (hasUnwantedNativeScVariant(wantTitle, candidateRawTitle)) return true;
+  const wantNorm = normalizeClassificationText(wantTitle);
+  const candLower = candidateRawTitle.toLowerCase();
+  const extraPatterns: Array<[RegExp, RegExp]> = [
+    [/纯伴奏|伴奏|无人声|消音|卡拉ok/i, /\b(instrumental|karaoke)\b/i],
+    [/drumless|无鼓|鼓谱|贝斯|吉他谱|钢琴版|钢琴|翻唱|教学|bateria|tabs?\b/i, /\b(drum|drums|bass|guitar|piano|cover|tutorial)\b/i],
+  ];
+  for (const [candRe, wantRe] of extraPatterns) {
+    if (candRe.test(candLower) && !wantRe.test(wantNorm)) return true;
+  }
+  return false;
 }
 
 async function getSoundCloudClientIdNative(): Promise<string | null> {
@@ -2130,7 +2191,7 @@ async function resolveSoundCloudCandidatesNative(
 
       if (expectedDurationSec && expectedDurationSec > 60) {
         const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-        if (diff > 32) continue;
+        if (diff > 65) continue;
       }
 
       const trans = item.media?.transcodings ?? [];
@@ -2162,7 +2223,7 @@ async function resolveSoundCloudCandidatesNative(
 
       scored.push({
         score,
-        trackId: `sc_${item.id || 'tr'}`,
+        trackId: `sc_${chosen.format?.protocol === 'hls' ? 'hls_' : 'prog_'}${item.id || 'tr'}`,
         transcodingUrl: chosen.url,
       });
     }
@@ -2187,6 +2248,94 @@ async function resolveSoundCloudCandidatesNative(
 
     if (out.length > 0) {
       nativeScCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const nativeAudiusCandidatesCache = new Map<
+  string,
+  { ts: number; candidates: NativeAudioCandidate[] }
+>();
+
+async function resolveAudiusCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+  const cached = nativeAudiusCandidatesCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 25 * 60 * 1000) {
+    return cached.candidates;
+  }
+
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+
+  try {
+    const json = await fetchJsonSafe<{
+      data?: Array<{
+        id?: string;
+        title?: string;
+        duration?: number;
+        is_streamable?: boolean;
+        user?: { name?: string; handle?: string };
+      }>;
+    }>(
+      `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
+      { timeoutMs: 2800 },
+    );
+
+    const scored: Array<{ id: string; score: number }> = [];
+    for (const item of json?.data ?? []) {
+      const durSec = Number(item.duration || 0);
+      if (!item.id || !item.title || item.is_streamable === false || durSec < 60 || durSec > 600) {
+        continue;
+      }
+      if (hasUnwantedNativeFullVariant(title, item.title)) continue;
+      const stripped = stripEditorialBracketsNative(item.title) || item.title;
+      const titleMatch = matchesNativeSoundCloudTitle(
+        cleanTitle,
+        stripped,
+        Boolean(expectedDurationSec && expectedDurationSec > 60),
+      );
+      if (!titleMatch.matched) continue;
+
+      const normTitle = normalizeMatchKey(item.title);
+      const normUser = normalizeMatchKey(item.user?.name || item.user?.handle || '');
+      const artistOk =
+        !wantArtistNorm || normTitle.includes(wantArtistNorm) || normUser.includes(wantArtistNorm);
+      if (!artistOk) continue;
+
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        const diff = Math.abs(durSec - expectedDurationSec);
+        if (diff > 65) continue;
+      }
+
+      let score = titleMatch.exact ? 25 : 12;
+      if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 12;
+      if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        score += Math.max(0, 15 - Math.abs(durSec - expectedDurationSec));
+      }
+      scored.push({ id: item.id, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const out: NativeAudioCandidate[] = scored.slice(0, 2).map((cand) => ({
+      url: `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
+      userAgent: 'Sonora/1.1',
+      videoId: `aud_${cand.id}`,
+    }));
+
+    if (out.length > 0) {
+      nativeAudiusCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
     }
     return out;
   } catch {
@@ -2302,22 +2451,29 @@ export async function resolveNativeDirectAudioCandidates(
 
   const collected: NativeAudioCandidate[] = [];
   const seenUrls = new Set<string>();
+  const pushUnique = (list: NativeAudioCandidate[]) => {
+    for (const c of list) {
+      if (!seenUrls.has(c.url)) {
+        seenUrls.add(c.url);
+        collected.push(c);
+      }
+    }
+  };
 
-  // Start SoundCloud lookup in parallel immediately so fallback adds zero latency if YouTube fails
+  // Start SoundCloud & Audius lookups in parallel immediately so fallback adds zero latency if YouTube fails
   const scPromise = title
     ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec)
     : Promise.resolve<NativeAudioCandidate[]>([]);
+  const audPromise = title
+    ? resolveAudiusCandidatesNative(title, artist || '', durationSec)
+    : Promise.resolve<NativeAudioCandidate[]>([]);
 
+  let ytCollected: NativeAudioCandidate[] = [];
   for (const videoId of validIds) {
     const cached = directAudioCandidatesCache.get(videoId);
     if (cached && Date.now() - cached.ts < 90 * 60 * 1000 && cached.candidates.length > 0) {
-      for (const c of cached.candidates) {
-        if (!seenUrls.has(c.url)) {
-          seenUrls.add(c.url);
-          collected.push(c);
-        }
-      }
-      if (collected.length > 0) return collected;
+      ytCollected = cached.candidates;
+      break;
     }
 
     const perVideo: NativeAudioCandidate[] = [];
@@ -2335,23 +2491,34 @@ export async function resolveNativeDirectAudioCandidates(
 
     if (perVideo.length > 0) {
       directAudioCandidatesCache.set(videoId, { ts: Date.now(), candidates: perVideo });
-      for (const c of perVideo) {
-        if (!seenUrls.has(c.url)) {
-          seenUrls.add(c.url);
-          collected.push(c);
-        }
-      }
-      return collected;
+      ytCollected = perVideo;
+      break;
     }
   }
 
-  const scCandidates = await scPromise;
-  for (const sc of scCandidates) {
-    if (!seenUrls.has(sc.url)) {
-      seenUrls.add(sc.url);
-      collected.push(sc);
-    }
+  if (ytCollected.length > 0) {
+    // Give already-running SoundCloud & Audius lookups a brief window so backup URLs are ready if ExoPlayer hits 403 on YouTube
+    pushUnique(ytCollected);
+    const [scQuick, audQuick] = await Promise.all([
+      Promise.race([
+        scPromise,
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 350)),
+      ]),
+      Promise.race([
+        audPromise,
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 350)),
+      ]),
+    ]);
+    pushUnique(scQuick.filter((c) => !c.videoId.startsWith('sc_hls_')));
+    pushUnique(audQuick);
+    pushUnique(scQuick.filter((c) => c.videoId.startsWith('sc_hls_')));
+    return collected;
   }
+
+  const [scCandidates, audCandidates] = await Promise.all([scPromise, audPromise]);
+  pushUnique(scCandidates.filter((c) => !c.videoId.startsWith('sc_hls_')));
+  pushUnique(audCandidates);
+  pushUnique(scCandidates.filter((c) => c.videoId.startsWith('sc_hls_')));
 
   return collected;
 }
