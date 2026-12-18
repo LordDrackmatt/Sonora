@@ -1906,17 +1906,17 @@ export async function resolveNativeDirectAudioCandidates(
   const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
   if (validIds.length === 0) return [];
 
-  const { visitorData, apiKey } = await getYouTubeVisitorContext(validIds[0]);
-  const playerBase = apiKey
-    ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(apiKey)}&prettyPrint=false`
-    : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+  const cleanPlayerUrl = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
-  const clients: Array<{
+  interface MobileClientConfig {
     ua: string;
     headers?: Record<string, string>;
     client: Record<string, unknown>;
     thirdParty?: Record<string, unknown>;
-  }> = [
+    useWebContext?: boolean;
+  }
+
+  const primaryClients: MobileClientConfig[] = [
     {
       ua: NATIVE_VR_USER_AGENT,
       headers: {
@@ -1933,7 +1933,6 @@ export async function resolveNativeDirectAudioCandidates(
         androidSdkVersion: 32,
         hl: 'es',
         gl: 'ES',
-        ...(visitorData ? { visitorData } : {}),
       },
     },
     {
@@ -1951,9 +1950,11 @@ export async function resolveNativeDirectAudioCandidates(
         osVersion: '18.3.2.22D82',
         hl: 'es',
         gl: 'ES',
-        ...(visitorData ? { visitorData } : {}),
       },
     },
+  ];
+
+  const fallbackClients: MobileClientConfig[] = [
     {
       ua: NATIVE_ANDROID_USER_AGENT,
       headers: {
@@ -1966,7 +1967,24 @@ export async function resolveNativeDirectAudioCandidates(
         androidSdkVersion: 34,
         hl: 'es',
         gl: 'ES',
-        ...(visitorData ? { visitorData } : {}),
+      },
+    },
+    {
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      headers: {
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.56.21',
+      },
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.56.21',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12',
+        androidSdkVersion: 32,
+        hl: 'es',
+        gl: 'ES',
       },
     },
     {
@@ -1976,11 +1994,47 @@ export async function resolveNativeDirectAudioCandidates(
         clientVersion: '2.0',
         hl: 'es',
         gl: 'ES',
-        ...(visitorData ? { visitorData } : {}),
       },
       thirdParty: { embedUrl: 'https://www.youtube.com/' },
+      useWebContext: true,
     },
   ];
+
+  const queryClient = async (
+    videoId: string,
+    cfg: MobileClientConfig,
+    webCtx?: { visitorData: string; apiKey: string },
+  ): Promise<NativeAudioCandidate[]> => {
+    const endpoint =
+      cfg.useWebContext && webCtx?.apiKey
+        ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(webCtx.apiKey)}&prettyPrint=false`
+        : cleanPlayerUrl;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': cfg.ua,
+      ...(cfg.headers || {}),
+      ...(cfg.useWebContext && webCtx?.visitorData ? { 'X-Goog-Visitor-Id': webCtx.visitorData } : {}),
+    };
+    const clientPayload: Record<string, unknown> = {
+      ...cfg.client,
+      ...(cfg.useWebContext && webCtx?.visitorData ? { visitorData: webCtx.visitorData } : {}),
+    };
+    const context: Record<string, unknown> = { client: clientPayload };
+    if (cfg.thirdParty) context.thirdParty = cfg.thirdParty;
+
+    const res = await fetchJsonSafe<InnertubePlayerResponse>(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        context,
+        videoId,
+        contentCheckOk: true,
+        racyCheckOk: true,
+      }),
+      timeoutMs: 3800,
+    });
+    return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
+  };
 
   const collected: NativeAudioCandidate[] = [];
   const seenUrls = new Set<string>();
@@ -1998,32 +2052,24 @@ export async function resolveNativeDirectAudioCandidates(
     }
 
     const perVideo: NativeAudioCandidate[] = [];
-    for (const cfg of clients) {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'User-Agent': cfg.ua,
-        ...(cfg.headers || {}),
-        ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
-      };
-      const context: Record<string, unknown> = { client: cfg.client };
-      if (cfg.thirdParty) context.thirdParty = cfg.thirdParty;
+    const primaryResults = await Promise.all(
+      primaryClients.map((cfg) => queryClient(videoId, cfg)),
+    );
+    for (const list of primaryResults) {
+      perVideo.push(...list);
+    }
 
-      const res = await fetchJsonSafe<InnertubePlayerResponse>(playerBase, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          context,
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
-        timeoutMs: 3800,
-      });
-
-      const found = extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
-      if (found.length > 0) {
-        perVideo.push(...found);
-        break;
+    if (perVideo.length === 0) {
+      let webCtx: { visitorData: string; apiKey: string } | undefined;
+      for (const cfg of fallbackClients) {
+        if (cfg.useWebContext && !webCtx) {
+          webCtx = await getYouTubeVisitorContext(videoId);
+        }
+        const found = await queryClient(videoId, cfg, webCtx);
+        if (found.length > 0) {
+          perVideo.push(...found);
+          break;
+        }
       }
     }
 
