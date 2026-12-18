@@ -21,6 +21,7 @@ import {
   importSpotifyNative,
   NATIVE_VR_USER_AGENT,
   resolveFullTrackNative,
+  resolveFallbackAudioUrlNative,
   resolveNativeDirectAudioCandidates,
   resolveNativeDirectAudioUrl,
   resolvePlayableRadioStreamNative,
@@ -52,6 +53,17 @@ export function isNativeApp(): boolean {
     return Capacitor.isNativePlatform();
   } catch {
     return false;
+  }
+}
+
+export function getNativePlatform(): 'android' | 'ios' | 'web' {
+  try {
+    if (!Capacitor.isNativePlatform()) return 'web';
+    const p = Capacitor.getPlatform();
+    if (p === 'android' || p === 'ios') return p;
+    return 'web';
+  } catch {
+    return 'web';
   }
 }
 
@@ -115,6 +127,64 @@ export async function fetchFullTrackVideoIds(
   }
 
   return resolveFullTrackNative(title, artist, durationSec);
+}
+
+export function buildTrackStreamUrl(opts: {
+  videoIds?: string[];
+  title: string;
+  artist: string;
+  durationSec?: number;
+  mode: 'full' | 'fallback' | 'auto';
+  fallbackUrl?: string;
+}): string {
+  const params = new URLSearchParams();
+  if (opts.videoIds && opts.videoIds.length > 0) {
+    params.set('ids', opts.videoIds.slice(0, 3).join(','));
+  }
+  params.set('title', opts.title);
+  params.set('artist', opts.artist);
+  if (opts.durationSec && opts.durationSec > 0) {
+    params.set('durationSec', String(Math.round(opts.durationSec)));
+  }
+  params.set('mode', opts.mode);
+  if (opts.fallbackUrl) {
+    params.set('fallbackUrl', opts.fallbackUrl);
+  }
+  return apiUrl(`/api/catalog/track-stream?${params.toString()}`);
+}
+
+export async function prefetchTrackStreamOnServer(
+  videoIds: string[],
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<{ hasFull: boolean; hasFallback: boolean }> {
+  if (!hasBackendServer()) return { hasFull: false, hasFallback: false };
+  try {
+    const params = new URLSearchParams({ title, artist });
+    if (videoIds.length > 0) params.set('ids', videoIds.slice(0, 3).join(','));
+    if (durationSec && durationSec > 0) {
+      params.set('durationSec', String(Math.round(durationSec)));
+    }
+    const resp = await fetch(apiUrl(`/api/catalog/prefetch-stream?${params.toString()}`), {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok) return { hasFull: false, hasFallback: false };
+    const data = (await resp.json()) as { hasFull?: boolean; hasFallback?: boolean };
+    return {
+      hasFull: Boolean(data.hasFull),
+      hasFallback: Boolean(data.hasFallback),
+    };
+  } catch {
+    return { hasFull: false, hasFallback: false };
+  }
+}
+
+export async function fetchFallbackAudioUrl(
+  title: string,
+  artist: string,
+): Promise<string | null> {
+  return resolveFallbackAudioUrlNative(title, artist);
 }
 
 export async function fetchFullTrackDirectAudioCandidates(

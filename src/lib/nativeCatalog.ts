@@ -1916,43 +1916,54 @@ export async function resolveNativeDirectAudioCandidates(
     useWebContext?: boolean;
   }
 
-  const primaryClients: MobileClientConfig[] = [
-    {
-      ua: NATIVE_VR_USER_AGENT,
-      headers: {
-        'X-YouTube-Client-Name': '28',
-        'X-YouTube-Client-Version': '1.60.19',
-      },
-      client: {
-        clientName: 'ANDROID_VR',
-        clientVersion: '1.60.19',
-        deviceMake: 'Oculus',
-        deviceModel: 'Quest 3',
-        osName: 'Android',
-        osVersion: '12L',
-        androidSdkVersion: 32,
-        hl: 'es',
-        gl: 'ES',
-      },
+  const isIosNative = (() => {
+    try {
+      return Capacitor.getPlatform() === 'ios';
+    } catch {
+      return false;
+    }
+  })();
+
+  const vrClient: MobileClientConfig = {
+    ua: NATIVE_VR_USER_AGENT,
+    headers: {
+      'X-YouTube-Client-Name': '28',
+      'X-YouTube-Client-Version': '1.60.19',
     },
-    {
-      ua: NATIVE_IOS_USER_AGENT,
-      headers: {
-        'X-YouTube-Client-Name': '5',
-        'X-YouTube-Client-Version': '20.10.4',
-      },
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-        hl: 'es',
-        gl: 'ES',
-      },
+    client: {
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.60.19',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      osName: 'Android',
+      osVersion: '12L',
+      androidSdkVersion: 32,
+      hl: 'es',
+      gl: 'ES',
     },
-  ];
+  };
+
+  const iosClient: MobileClientConfig = {
+    ua: NATIVE_IOS_USER_AGENT,
+    headers: {
+      'X-YouTube-Client-Name': '5',
+      'X-YouTube-Client-Version': '20.10.4',
+    },
+    client: {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'es',
+      gl: 'ES',
+    },
+  };
+
+  const primaryClients: MobileClientConfig[] = isIosNative
+    ? [iosClient, vrClient]
+    : [vrClient, iosClient];
 
   const fallbackClients: MobileClientConfig[] = [
     {
@@ -2091,6 +2102,67 @@ export async function resolveNativeDirectAudioCandidates(
 export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<string | null> {
   const candidates = await resolveNativeDirectAudioCandidates(videoIds);
   return candidates[0]?.url ?? null;
+}
+
+const nativeFallbackAudioCache = new Map<string, { ts: number; url: string | null }>();
+
+export async function resolveFallbackAudioUrlNative(
+  rawTitle: string,
+  rawArtist: string,
+): Promise<string | null> {
+  const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle.trim();
+  const primaryArtist =
+    rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist.trim();
+  if (!cleanTitle) return null;
+
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+  const cached = nativeFallbackAudioCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) return cached.url;
+
+  try {
+    const term = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const itJson = await fetchItunesJson<{
+      results?: Array<{ trackName?: string; artistName?: string; previewUrl?: string }>;
+    }>(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&country=ES&limit=6`,
+      2800,
+    );
+    const itRows = (itJson?.results ?? []).filter((r) => Boolean(r.previewUrl));
+    const wantNorm = normalizeMatchKey(cleanTitle);
+    const picked =
+      itRows.find(
+        (r) =>
+          (!primaryArtist || (r.artistName && artistNamesMatch(r.artistName, primaryArtist))) &&
+          r.trackName &&
+          normalizeMatchKey(cleanLyricsTrackTitle(r.trackName) || r.trackName) === wantNorm,
+      ) ??
+      itRows.find(
+        (r) => !primaryArtist || (r.artistName && artistNamesMatch(r.artistName, primaryArtist)),
+      ) ??
+      itRows[0];
+
+    if (picked?.previewUrl) {
+      nativeFallbackAudioCache.set(cacheKey, { ts: Date.now(), url: picked.previewUrl });
+      return picked.previewUrl;
+    }
+
+    const dzJson = await fetchJsonSafe<{
+      data?: Array<{ title?: string; preview?: string; artist?: { name?: string } }>;
+    }>(`https://api.deezer.com/search/track?q=${encodeURIComponent(term)}&limit=5`, {
+      timeoutMs: 2800,
+    });
+    const dzRows = (dzJson?.data ?? []).filter((r) => Boolean(r.preview));
+    const dzPicked =
+      dzRows.find(
+        (r) => !primaryArtist || (r.artist?.name && artistNamesMatch(r.artist.name, primaryArtist)),
+      ) ?? dzRows[0];
+
+    const url = dzPicked?.preview ?? null;
+    nativeFallbackAudioCache.set(cacheKey, { ts: Date.now(), url });
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 export async function resolvePlayableRadioStreamNative(rawUrl: string): Promise<string> {
