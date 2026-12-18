@@ -226,6 +226,7 @@ class SonoraAudioEngine {
   private nativeErrorHandled = false;
   private nativeEndedHandled = false;
   private nativeLoopingSynth = false;
+  private nativeAltRetryGen = 0;
   private nativeHooked = false;
   private lastAutoTrackGenHandled = 0;
   private synthAnchorMs = 0;
@@ -550,6 +551,7 @@ class SonoraAudioEngine {
       }
     }
 
+    const triedCandidates = [...this.nativeCandidates];
     const fallbackIds = [...this.nativeFallbackVideoIds];
     const fallbackUrl = this.nativeFallbackUrl;
     this.nativeErrorHandled = true;
@@ -564,13 +566,49 @@ class SonoraAudioEngine {
     }
 
     if (this.isAndroidNative()) {
+      const triedAltFullSource = triedCandidates.some(
+        (c) => c.videoId.startsWith('sc_') || c.videoId.startsWith('aud_'),
+      );
       void (async () => {
+        if (
+          !triedAltFullSource &&
+          this.nativeAltRetryGen !== gen &&
+          track.source !== 'catalog' &&
+          track.title
+        ) {
+          this.nativeAltRetryGen = gen;
+          const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+          const altCandidates = await fetchFullTrackDirectAudioCandidates(
+            [],
+            track.title,
+            track.artist,
+            expectedDur,
+          );
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          const firstAlt = altCandidates[0];
+          if (firstAlt?.url) {
+            if (
+              await this.playNativeAudioStream(
+                firstAlt.url,
+                track,
+                resumePos,
+                gen,
+                firstAlt.userAgent || NATIVE_VR_USER_AGENT,
+                fallbackIds,
+                altCandidates,
+              )
+            ) {
+              return;
+            }
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+          }
+        }
         if (hasBackendServer() && !fallbackUrl.includes('/api/catalog/track-stream')) {
           const proxyAutoUrl = buildTrackStreamUrl({
             videoIds: fallbackIds,
             title: track.title,
             artist: track.artist,
-            durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
+            durationSec: track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined,
             mode: 'auto',
             fallbackUrl: track.previewUrl,
           });
