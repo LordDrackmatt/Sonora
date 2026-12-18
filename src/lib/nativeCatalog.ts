@@ -1933,7 +1933,9 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'nightcore',
   'mashup',
   'megamix',
-  'mix',
+  'dj mix',
+  'club mix',
+  'extended mix',
   'medley',
   'popurri',
   'cover',
@@ -1951,8 +1953,6 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'bachata',
   'merengue',
   'banda',
-  'version',
-  'edit',
   'remake',
   'flip',
   'type beat',
@@ -2117,6 +2117,11 @@ async function getSoundCloudClientIdNative(): Promise<string | null> {
   return null;
 }
 
+export function prewarmNativeAudioResolvers(): void {
+  if (!isNative()) return;
+  void getSoundCloudClientIdNative();
+}
+
 async function resolveSoundCloudCandidatesNative(
   title: string,
   artist: string,
@@ -2139,104 +2144,125 @@ async function resolveSoundCloudCandidatesNative(
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
 
   try {
-    const sr = await fetchJsonSafe<{
-      collection?: Array<{
-        id?: number;
-        title?: string;
-        duration?: number;
-        policy?: string;
-        user?: { username?: string };
-        publisher_metadata?: { artist?: string };
-        media?: {
-          transcodings?: Array<{
-            url?: string;
-            format?: { protocol?: string; mime_type?: string };
-          }>;
-        };
-      }>;
-    }>(
-      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25&client_id=${encodeURIComponent(clientId)}`,
-      { timeoutMs: 2800 },
-    );
+    type NativeScTrackItem = {
+      id?: number;
+      title?: string;
+      duration?: number;
+      policy?: string;
+      user?: { username?: string };
+      publisher_metadata?: { artist?: string };
+      media?: {
+        transcodings?: Array<{
+          url?: string;
+          format?: { protocol?: string; mime_type?: string };
+        }>;
+      };
+    };
 
-    const scored: Array<{
-      score: number;
-      trackId: string;
-      transcodingUrl: string;
-    }> = [];
+    const scoreItems = (items: NativeScTrackItem[]) => {
+      const scored: Array<{
+        score: number;
+        trackId: string;
+        transcodingUrl: string;
+        isHls: boolean;
+      }> = [];
 
-    for (const item of sr?.collection ?? []) {
-      const durMs = item.duration || 0;
-      if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) {
-        continue;
+      for (const item of items) {
+        const durMs = item.duration || 0;
+        if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) {
+          continue;
+        }
+        if (!expectedDurationSec && durMs > 460000) continue;
+        if (hasUnwantedNativeScVariant(title, item.title)) continue;
+        const titleMatch = matchesNativeSoundCloudTitle(
+          cleanTitle,
+          item.title,
+          Boolean(expectedDurationSec && expectedDurationSec > 60),
+        );
+        if (!titleMatch.matched) continue;
+
+        const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
+        const itemUserRaw = item.user?.username || '';
+        const itemPubRaw = item.publisher_metadata?.artist || '';
+        const itemUserNorm = normalizeMatchKey(itemUserRaw);
+        const itemPubNorm = normalizeMatchKey(itemPubRaw);
+        const artistMatches =
+          !wantArtistNorm ||
+          itemUserNorm.includes(wantArtistNorm) ||
+          itemPubNorm.includes(wantArtistNorm) ||
+          itemTitleNorm.includes(wantArtistNorm) ||
+          (itemUserRaw && artistNamesMatch(itemUserRaw, primaryArtist)) ||
+          (itemPubRaw && artistNamesMatch(itemPubRaw, primaryArtist));
+        if (!artistMatches) continue;
+
+        if (expectedDurationSec && expectedDurationSec > 60) {
+          const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
+          if (diff > 65) continue;
+        }
+
+        const trans = item.media?.transcodings ?? [];
+        const prog = trans.find(
+          (t) =>
+            t.url &&
+            !/\/preview\b/i.test(t.url) &&
+            t.format?.protocol === 'progressive' &&
+            /mpeg|mp4/i.test(t.format?.mime_type || ''),
+        );
+        const hls = trans.find(
+          (t) =>
+            t.url &&
+            !/\/preview\b/i.test(t.url) &&
+            t.format?.protocol === 'hls' &&
+            !/encrypted/i.test(t.format?.mime_type || '') &&
+            (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
+        );
+        const chosen = prog ?? hls;
+        if (!chosen?.url) continue;
+
+        let score = 0;
+        if (titleMatch.exact) score += 20;
+        if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
+        if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
+        if (chosen.format?.protocol === 'progressive') score += 8;
+        if (expectedDurationSec && expectedDurationSec > 60) {
+          const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
+          score += Math.max(0, 15 - diff);
+        }
+
+        const isHls = chosen.format?.protocol === 'hls';
+        scored.push({
+          score,
+          trackId: `sc_${isHls ? 'hls_' : 'prog_'}${item.id || 'tr'}`,
+          transcodingUrl: chosen.url,
+          isHls,
+        });
       }
-      if (!expectedDurationSec && durMs > 460000) continue;
-      if (hasUnwantedNativeScVariant(title, item.title)) continue;
-      const titleMatch = matchesNativeSoundCloudTitle(
-        cleanTitle,
-        item.title,
-        Boolean(expectedDurationSec && expectedDurationSec > 60),
+
+      scored.sort((a, b) => b.score - a.score);
+      return scored;
+    };
+
+    const fetchScQuery = async (q: string): Promise<NativeScTrackItem[]> => {
+      const sr = await fetchJsonSafe<{ collection?: NativeScTrackItem[] }>(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=30&client_id=${encodeURIComponent(clientId)}`,
+        { timeoutMs: 2500 },
       );
-      if (!titleMatch.matched) continue;
+      return sr?.collection ?? [];
+    };
 
-      const itemTitleNorm = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
-      const itemUserNorm = normalizeMatchKey(item.user?.username || '');
-      const itemPubNorm = normalizeMatchKey(item.publisher_metadata?.artist || '');
-      const artistMatches =
-        !wantArtistNorm ||
-        itemUserNorm.includes(wantArtistNorm) ||
-        itemPubNorm.includes(wantArtistNorm) ||
-        itemTitleNorm.includes(wantArtistNorm);
-      if (!artistMatches) continue;
-
-      if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-        if (diff > 65) continue;
-      }
-
-      const trans = item.media?.transcodings ?? [];
-      const prog = trans.find(
-        (t) =>
-          t.url &&
-          t.format?.protocol === 'progressive' &&
-          /mpeg|mp4/i.test(t.format?.mime_type || ''),
-      );
-      const hls = trans.find(
-        (t) =>
-          t.url &&
-          t.format?.protocol === 'hls' &&
-          !/encrypted/i.test(t.format?.mime_type || '') &&
-          (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
-      );
-      const chosen = prog ?? hls;
-      if (!chosen?.url) continue;
-
-      let score = 0;
-      if (titleMatch.exact) score += 20;
-      if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
-      if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
-      if (chosen.format?.protocol === 'progressive') score += 8;
-      if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-        score += Math.max(0, 15 - diff);
-      }
-
-      scored.push({
-        score,
-        trackId: `sc_${chosen.format?.protocol === 'hls' ? 'hls_' : 'prog_'}${item.id || 'tr'}`,
-        transcodingUrl: chosen.url,
-      });
+    let scored = scoreItems(await fetchScQuery(query));
+    if (scored.length === 0 && primaryArtist) {
+      scored = scoreItems(await fetchScQuery(cleanTitle));
     }
 
-    scored.sort((a, b) => b.score - a.score);
-    const top = scored.slice(0, 2);
+    const top = scored.slice(0, 3);
     const resolvedList = await Promise.all(
       top.map(async (cand) => {
         const uJson = await fetchJsonSafe<{ url?: string }>(
           `${cand.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
-          { timeoutMs: 2200 },
+          { timeoutMs: 2000 },
         );
-        if (!uJson?.url) return null;
+        if (!uJson?.url || /\/preview\b/i.test(uJson.url)) return null;
         return {
           url: uJson.url,
           userAgent: 'Sonora/1.1',
@@ -2277,70 +2303,80 @@ async function resolveAudiusCandidatesNative(
 
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+  const audiusHosts = ['https://discoveryprovider.audius.co', 'https://api.audius.co'];
 
-  try {
-    const json = await fetchJsonSafe<{
-      data?: Array<{
-        id?: string;
-        title?: string;
-        duration?: number;
-        is_streamable?: boolean;
-        user?: { name?: string; handle?: string };
-      }>;
-    }>(
-      `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
-      { timeoutMs: 2800 },
-    );
-
-    const scored: Array<{ id: string; score: number }> = [];
-    for (const item of json?.data ?? []) {
-      const durSec = Number(item.duration || 0);
-      if (!item.id || !item.title || item.is_streamable === false || durSec < 60 || durSec > 600) {
-        continue;
-      }
-      if (hasUnwantedNativeFullVariant(title, item.title)) continue;
-      const stripped = stripEditorialBracketsNative(item.title) || item.title;
-      const titleMatch = matchesNativeSoundCloudTitle(
-        cleanTitle,
-        stripped,
-        Boolean(expectedDurationSec && expectedDurationSec > 60),
+  for (const host of audiusHosts) {
+    try {
+      const json = await fetchJsonSafe<{
+        data?: Array<{
+          id?: string;
+          title?: string;
+          duration?: number;
+          is_streamable?: boolean;
+          user?: { name?: string; handle?: string };
+        }>;
+      }>(
+        `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=15`,
+        { timeoutMs: 2200 },
       );
-      if (!titleMatch.matched) continue;
 
-      const normTitle = normalizeMatchKey(item.title);
-      const normUser = normalizeMatchKey(item.user?.name || item.user?.handle || '');
-      const artistOk =
-        !wantArtistNorm || normTitle.includes(wantArtistNorm) || normUser.includes(wantArtistNorm);
-      if (!artistOk) continue;
+      if (!json?.data) continue;
 
-      if (expectedDurationSec && expectedDurationSec > 60) {
-        const diff = Math.abs(durSec - expectedDurationSec);
-        if (diff > 65) continue;
+      const scored: Array<{ id: string; score: number }> = [];
+      for (const item of json.data) {
+        const durSec = Number(item.duration || 0);
+        if (!item.id || !item.title || item.is_streamable === false || durSec < 60 || durSec > 600) {
+          continue;
+        }
+        if (hasUnwantedNativeFullVariant(title, item.title)) continue;
+        const stripped = stripEditorialBracketsNative(item.title) || item.title;
+        const titleMatch = matchesNativeSoundCloudTitle(
+          cleanTitle,
+          stripped,
+          Boolean(expectedDurationSec && expectedDurationSec > 60),
+        );
+        if (!titleMatch.matched) continue;
+
+        const normTitle = normalizeMatchKey(item.title);
+        const rawUser = item.user?.name || item.user?.handle || '';
+        const normUser = normalizeMatchKey(rawUser);
+        const artistOk =
+          !wantArtistNorm ||
+          normTitle.includes(wantArtistNorm) ||
+          normUser.includes(wantArtistNorm) ||
+          (rawUser && artistNamesMatch(rawUser, primaryArtist));
+        if (!artistOk) continue;
+
+        if (expectedDurationSec && expectedDurationSec > 60) {
+          const diff = Math.abs(durSec - expectedDurationSec);
+          if (diff > 65) continue;
+        }
+
+        let score = titleMatch.exact ? 25 : 12;
+        if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 12;
+        if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
+        if (expectedDurationSec && expectedDurationSec > 60) {
+          score += Math.max(0, 15 - Math.abs(durSec - expectedDurationSec));
+        }
+        scored.push({ id: item.id, score });
       }
 
-      let score = titleMatch.exact ? 25 : 12;
-      if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 12;
-      if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
-      if (expectedDurationSec && expectedDurationSec > 60) {
-        score += Math.max(0, 15 - Math.abs(durSec - expectedDurationSec));
+      scored.sort((a, b) => b.score - a.score);
+      const out: NativeAudioCandidate[] = scored.slice(0, 3).map((cand) => ({
+        url: `${host}/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
+        userAgent: 'Sonora/1.1',
+        videoId: `aud_${cand.id}`,
+      }));
+
+      if (out.length > 0) {
+        nativeAudiusCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
       }
-      scored.push({ id: item.id, score });
+      return out;
+    } catch {
+      // Try next Audius host
     }
-
-    scored.sort((a, b) => b.score - a.score);
-    const out: NativeAudioCandidate[] = scored.slice(0, 2).map((cand) => ({
-      url: `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
-      userAgent: 'Sonora/1.1',
-      videoId: `aud_${cand.id}`,
-    }));
-
-    if (out.length > 0) {
-      nativeAudiusCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
-    }
-    return out;
-  } catch {
-    return [];
   }
+  return [];
 }
 
 export async function resolveNativeDirectAudioCandidates(
@@ -2469,44 +2505,45 @@ export async function resolveNativeDirectAudioCandidates(
     : Promise.resolve<NativeAudioCandidate[]>([]);
 
   let ytCollected: NativeAudioCandidate[] = [];
-  for (const videoId of validIds) {
-    const cached = directAudioCandidatesCache.get(videoId);
-    if (cached && Date.now() - cached.ts < 90 * 60 * 1000 && cached.candidates.length > 0) {
-      ytCollected = cached.candidates;
-      break;
-    }
-
-    const perVideo: NativeAudioCandidate[] = [];
-    const primaryResults = await Promise.all(
-      primaryClients.map((cfg) => queryClient(videoId, cfg)),
-    );
-    for (const list of primaryResults) {
-      perVideo.push(...list);
-    }
-
-    if (perVideo.length === 0) {
-      const fbFound = await queryClient(videoId, fallbackClient);
-      perVideo.push(...fbFound);
-    }
-
-    if (perVideo.length > 0) {
-      directAudioCandidatesCache.set(videoId, { ts: Date.now(), candidates: perVideo });
-      ytCollected = perVideo;
-      break;
+  if (validIds.length > 0) {
+    const cachedHit = validIds
+      .map((vid) => directAudioCandidatesCache.get(vid))
+      .find((c) => c && Date.now() - c.ts < 90 * 60 * 1000 && c.candidates.length > 0);
+    if (cachedHit) {
+      ytCollected = cachedHit.candidates;
+    } else {
+      const primaryResults = await Promise.all(
+        validIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg))),
+      );
+      const perBatch: NativeAudioCandidate[] = [];
+      for (const list of primaryResults) {
+        perBatch.push(...list);
+      }
+      if (perBatch.length === 0) {
+        const fbResults = await Promise.all(validIds.map((vid) => queryClient(vid, fallbackClient)));
+        for (const list of fbResults) {
+          perBatch.push(...list);
+        }
+      }
+      if (perBatch.length > 0) {
+        const firstVid = perBatch[0].videoId;
+        directAudioCandidatesCache.set(firstVid, { ts: Date.now(), candidates: perBatch });
+        ytCollected = perBatch;
+      }
     }
   }
 
   if (ytCollected.length > 0) {
-    // Give already-running SoundCloud & Audius lookups a brief window so backup URLs are ready if ExoPlayer hits 403 on YouTube
+    // Keep startup snappy: brief 120ms window for already-running SoundCloud/Audius backups
     pushUnique(ytCollected);
     const [scQuick, audQuick] = await Promise.all([
       Promise.race([
         scPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 350)),
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 120)),
       ]),
       Promise.race([
         audPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 350)),
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 120)),
       ]),
     ]);
     pushUnique(scQuick.filter((c) => !c.videoId.startsWith('sc_hls_')));
@@ -3748,65 +3785,89 @@ export async function fetchRecommendedStylesNative(): Promise<RecommendedStyleGr
     { id: 'rock', label: 'Rock', queries: ['rock', 'rock español'] },
     { id: 'pop', label: 'Pop y Éxitos', queries: ['pop', 'pop español exitos'] },
     { id: 'urbano', label: 'Urbano y Hip-Hop', queries: ['rap hip hop', 'urbano español'] },
+    { id: 'reggaeton', label: 'Reguetón', queries: ['reggaeton', 'perreo reggaeton'] },
+    { id: 'latino', label: 'Latino', queries: ['exitos latinos', 'latin hits'] },
+    { id: 'trap', label: 'Trap y Drill', queries: ['trap español', 'trap hip hop'] },
     { id: 'indie', label: 'Indie y Alternativo', queries: ['indie', 'indie español'] },
     { id: 'electronica', label: 'Electrónica y Dance', queries: ['electronica', 'electronic dance'] },
-    { id: 'latino', label: 'Latino y Reguetón', queries: ['reggaeton', 'exitos latinos'] },
+    { id: 'house-techno', label: 'House y Techno', queries: ['house music', 'techno'] },
     { id: 'metal', label: 'Heavy y Metal', queries: ['metal', 'heavy metal rock'] },
-    { id: 'acustico', label: 'Acústico, Jazz y Relax', queries: ['jazz chill', 'acoustic chill'] },
+    { id: 'punk', label: 'Punk y Hardcore', queries: ['punk rock', 'pop punk'] },
+    { id: 'rnb-soul', label: 'R&B y Soul', queries: ['rnb soul', 'neo soul'] },
+    { id: 'funk-disco', label: 'Funk y Disco', queries: ['funk disco', 'nu disco'] },
+    { id: 'jazz', label: 'Jazz', queries: ['jazz', 'smooth jazz'] },
+    { id: 'blues', label: 'Blues', queries: ['blues', 'electric blues'] },
+    { id: 'clasica', label: 'Clásica', queries: ['musica clasica', 'classical music'] },
+    { id: 'flamenco', label: 'Flamenco y Rumba', queries: ['flamenco', 'rumba española'] },
+    { id: 'salsa-bachata', label: 'Salsa y Bachata', queries: ['salsa', 'bachata'] },
+    { id: 'reggae-ska', label: 'Reggae y Ska', queries: ['reggae', 'ska rock'] },
+    { id: 'country-folk', label: 'Folk y Country', queries: ['folk', 'country music'] },
+    { id: 'acustico', label: 'Acústico, Chill y Relax', queries: ['acoustic chill', 'chill relax'] },
+    { id: 'lofi-focus', label: 'Lo-Fi y Concentración', queries: ['lofi beats', 'study focus'] },
+    { id: 'bandas-sonoras', label: 'Bandas Sonoras', queries: ['soundtrack', 'cine bandas sonoras'] },
+    { id: 'retro-80s-90s', label: 'Clásicos 80s y 90s', queries: ['80s hits', '90s hits'] },
+    { id: 'kpop', label: 'K-Pop y J-Pop', queries: ['kpop', 'jpop'] },
+    { id: 'infantil', label: 'Infantil y Familia', queries: ['musica infantil', 'disney songs'] },
   ];
 
   const isSeasonalNoise = (title: string) =>
     /\b(christmas|weihnacht|navidad|no[eë]l|xmas|holiday|feliz navidad)\b/i.test(title);
 
-  const styles = await Promise.all(
-    styleConfigs.map(async (cfg) => {
-      const responses = await Promise.all(
-        cfg.queries.map((q) =>
-          fetchDeezerJson<{
-            data?: Array<{
-              id?: number;
-              title?: string;
-              nb_tracks?: number;
-              picture_big?: string;
-              picture_medium?: string;
-              user?: { name?: string };
-            }>;
-          }>(`https://api.deezer.com/search/playlist?q=${encodeURIComponent(q)}&limit=30`, 3500),
-        ),
-      );
-      const combined = responses
-        .flatMap((dz) => dz?.data ?? [])
-        .filter(
-          (p) =>
-            Boolean(p.id && p.title) &&
-            (p.nb_tracks || 0) >= 12 &&
-            Boolean(p.picture_big || p.picture_medium) &&
-            !isSeasonalNoise(p.title || ''),
-        )
-        .sort((a, b) => (b.nb_tracks || 0) - (a.nb_tracks || 0));
+  const fetchStyleGroup = async (cfg: (typeof styleConfigs)[number]): Promise<RecommendedStyleGroup> => {
+    const responses = await Promise.all(
+      cfg.queries.map((q) =>
+        fetchDeezerJson<{
+          data?: Array<{
+            id?: number;
+            title?: string;
+            nb_tracks?: number;
+            picture_big?: string;
+            picture_medium?: string;
+            user?: { name?: string };
+          }>;
+        }>(`https://api.deezer.com/search/playlist?q=${encodeURIComponent(q)}&limit=25`, 3200),
+      ),
+    );
+    const combined = responses
+      .flatMap((dz) => dz?.data ?? [])
+      .filter(
+        (p) =>
+          Boolean(p.id && p.title) &&
+          (p.nb_tracks || 0) >= 12 &&
+          Boolean(p.picture_big || p.picture_medium) &&
+          !isSeasonalNoise(p.title || ''),
+      )
+      .sort((a, b) => (b.nb_tracks || 0) - (a.nb_tracks || 0));
 
-      const seenIds = new Set<number>();
-      const seenNames = new Set<string>();
-      const playlists: SearchPlaylistResult[] = [];
-      for (const p of combined) {
-        if (!p.id || !p.title || seenIds.has(p.id)) continue;
-        const cover = p.picture_big || p.picture_medium || '';
-        const normTitle = normalizeMatchKey(p.title);
-        if (!cover || !normTitle || seenNames.has(normTitle)) continue;
-        seenIds.add(p.id);
-        seenNames.add(normTitle);
-        playlists.push({
-          id: `dz_pl_${p.id}`,
-          name: p.title,
-          owner: p.user?.name || 'Comunidad',
-          coverUrl: cover,
-          trackCount: p.nb_tracks || 0,
-        });
-        if (playlists.length >= 6) break;
-      }
-      return { id: cfg.id, label: cfg.label, playlists };
-    }),
-  );
+    const seenIds = new Set<number>();
+    const seenNames = new Set<string>();
+    const playlists: SearchPlaylistResult[] = [];
+    for (const p of combined) {
+      if (!p.id || !p.title || seenIds.has(p.id)) continue;
+      const cover = p.picture_big || p.picture_medium || '';
+      const normTitle = normalizeMatchKey(p.title);
+      if (!cover || !normTitle || seenNames.has(normTitle)) continue;
+      seenIds.add(p.id);
+      seenNames.add(normTitle);
+      playlists.push({
+        id: `dz_pl_${p.id}`,
+        name: p.title,
+        owner: p.user?.name || 'Comunidad',
+        coverUrl: cover,
+        trackCount: p.nb_tracks || 0,
+      });
+      if (playlists.length >= 6) break;
+    }
+    return { id: cfg.id, label: cfg.label, playlists };
+  };
+
+  const styles: RecommendedStyleGroup[] = [];
+  const batchSize = 6;
+  for (let i = 0; i < styleConfigs.length; i += batchSize) {
+    const batch = styleConfigs.slice(i, i + batchSize);
+    const batchRes = await Promise.all(batch.map(fetchStyleGroup));
+    styles.push(...batchRes);
+  }
 
   const nonEmpty = styles.filter((s) => s.playlists.length > 0);
   if (nonEmpty.length > 0) {
