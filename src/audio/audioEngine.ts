@@ -1,9 +1,14 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
+  buildTrackStreamUrl,
+  fetchFallbackAudioUrl,
   fetchFullTrackDirectAudioCandidates,
   fetchFullTrackVideoIds,
+  getNativePlatform,
+  hasBackendServer,
   isNativeApp,
   NATIVE_VR_USER_AGENT,
+  prefetchTrackStreamOnServer,
   resolvePlayableRadioUrlNative,
   type NativeAudioCandidate,
 } from '../lib/apkFallback';
@@ -135,6 +140,15 @@ class SonoraAudioEngine {
   private analyser: AnalyserNode | null = null;
 
   private htmlAudio: HTMLAudioElement | null = null;
+  private htmlAudioBound = false;
+  private htmlAudioHoldingSession = false;
+  private htmlStreamGen = 0;
+  private htmlStreamTrack: Track | null = null;
+  private htmlStreamStartSec = 0;
+  private htmlStreamFallbackIds: string[] = [];
+  private htmlStreamEstablished = false;
+  private htmlBgResumeCount = 0;
+  private htmlSeekApplied = false;
   private usingPreviewStream = false;
 
   private ytPlayer: YTPlayerInstance | null = null;
@@ -145,9 +159,14 @@ class SonoraAudioEngine {
   private ytHasStartedPlaying = false;
   private ytPollTimer: number | null = null;
   private ytWatchdogTimer: number | null = null;
+  private ytSuspendedToFallback = false;
+  private ytResumePositionSec = 0;
+  private ytResumeCandidates: string[] = [];
+  private ytBackgroundFallbackUrl = '';
 
   private fullTrackCache = new Map<string, string[]>();
   private inflightFullTrack = new Map<string, Promise<string[]>>();
+  private prefetchedStreamMap = new Map<string, { hasFull: boolean; hasFallback: boolean }>();
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -163,7 +182,6 @@ class SonoraAudioEngine {
   private synthTimer: number | null = null;
   private lastTickTime = 0;
   private nextSynthNoteTime = 0;
-  private keepAliveAudio: HTMLAudioElement | null = null;
   private keepAliveUrl: string | null = null;
   private ytBgFallbackTimer: number | null = null;
   private ytAutoResumeAttempts = 0;
@@ -587,36 +605,316 @@ class SonoraAudioEngine {
     }
   }
 
+  private isAndroidNative(): boolean {
+    return isNativeApp() && getNativePlatform() === 'android';
+  }
+
+  private ensurePersistentHtmlAudio(): HTMLAudioElement {
+    if (this.htmlAudio && this.htmlAudioBound) return this.htmlAudio;
+    const audio = this.htmlAudio ?? new Audio();
+    audio.preload = 'auto';
+    audio.setAttribute('playsinline', 'true');
+    audio.setAttribute('webkit-playsinline', 'true');
+    audio.setAttribute('x-webkit-airplay', 'allow');
+    this.htmlAudio = audio;
+
+    if (!this.htmlAudioBound) {
+      this.htmlAudioBound = true;
+
+      audio.addEventListener('loadedmetadata', () => {
+        if (this.htmlAudio !== audio || this.htmlAudioHoldingSession || !this.htmlStreamTrack) return;
+        const tr = this.htmlStreamTrack;
+        if (!tr.isLive && audio.duration && Number.isFinite(audio.duration) && audio.duration > 0) {
+          this.durationSec = Math.max(1, Math.round(audio.duration));
+          if (this.htmlStreamStartSec > 0 && !this.htmlSeekApplied) {
+            this.htmlSeekApplied = true;
+            if (this.htmlStreamStartSec < Math.max(0, audio.duration - 2)) {
+              audio.currentTime = this.htmlStreamStartSec;
+            } else {
+              audio.currentTime = 0;
+            }
+          }
+          this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+        }
+      });
+
+      audio.addEventListener('playing', () => {
+        if (this.htmlAudio !== audio || this.htmlAudioHoldingSession || !this.htmlStreamTrack) return;
+        this.htmlStreamEstablished = true;
+        this.htmlBgResumeCount = 0;
+        if (!isNativeApp() && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'playing';
+        }
+      });
+
+      audio.addEventListener('timeupdate', () => {
+        if (this.htmlAudio !== audio || this.htmlAudioHoldingSession || !this.htmlStreamTrack) return;
+        this.positionSec = this.htmlStreamTrack.isLive ? 0 : audio.currentTime;
+        this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+      });
+
+      audio.addEventListener('pause', () => {
+        if (
+          this.htmlAudio !== audio ||
+          this.htmlAudioHoldingSession ||
+          !this.htmlStreamTrack ||
+          !this.isPlaying
+        ) {
+          return;
+        }
+        if (document.hidden && this.htmlBgResumeCount < 3) {
+          this.htmlBgResumeCount += 1;
+          const pausedStreamGen = this.htmlStreamGen;
+          if (this.htmlAutoResumeTimer !== null) window.clearTimeout(this.htmlAutoResumeTimer);
+          this.htmlAutoResumeTimer = window.setTimeout(() => {
+            this.htmlAutoResumeTimer = null;
+            if (
+              this.htmlAudio === audio &&
+              !this.htmlAudioHoldingSession &&
+              this.htmlStreamGen === pausedStreamGen &&
+              this.isPlaying &&
+              audio.paused
+            ) {
+              void audio.play().catch(() => {});
+            }
+          }, 150);
+        }
+      });
+
+      audio.addEventListener('ended', () => {
+        if (this.htmlAudio !== audio || this.htmlAudioHoldingSession || !this.htmlStreamTrack) return;
+        const tr = this.htmlStreamTrack;
+        if (tr.isLive) return;
+        this.isPlaying = false;
+        this.syncAndroidNativeMedia(false, tr);
+        this.onEndedCb?.();
+      });
+
+      audio.addEventListener('error', () => {
+        if (
+          this.htmlAudio !== audio ||
+          this.htmlAudioHoldingSession ||
+          !this.htmlStreamEstablished ||
+          !this.usingPreviewStream
+        ) {
+          return;
+        }
+        const tr = this.htmlStreamTrack;
+        const gen = this.playGeneration;
+        const fallbackIds = [...this.htmlStreamFallbackIds];
+        this.htmlStreamEstablished = false;
+        this.usingPreviewStream = false;
+        if (!tr || !this.isPlaying) return;
+
+        if (tr.source === 'radio' || tr.source === 'podcast') {
+          this.isPlaying = false;
+          this.syncAndroidNativeMedia(false, tr);
+          this.onErrorCb?.(
+            tr.source === 'radio'
+              ? 'No se pudo conectar con esta emisora en directo.'
+              : 'No se pudo reproducir este episodio de podcast.',
+          );
+          return;
+        }
+
+        const resumePos = Math.max(0, Math.floor(this.positionSec || this.htmlStreamStartSec));
+        if (!document.hidden && fallbackIds.length > 0) {
+          this.holdHtmlAudioSession();
+          void this.ensureYouTubePlayer().then((player) => {
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (player && this.startYouTubePlayback(fallbackIds, player, resumePos, gen)) {
+              return;
+            }
+            void this.playPreviewOrSynth(tr, resumePos, gen);
+          });
+          return;
+        }
+        void this.playPreviewOrSynth(tr, resumePos, gen);
+      });
+    }
+
+    return audio;
+  }
+
+  private holdHtmlAudioSession(): void {
+    if (typeof window === 'undefined' || this.isAndroidNative()) return;
+    const audio = this.ensurePersistentHtmlAudio();
+    const silentUrl = this.getSilentWavUrl();
+    this.htmlAudioHoldingSession = true;
+    this.htmlStreamTrack = null;
+    this.htmlStreamEstablished = false;
+    this.usingPreviewStream = false;
+    audio.srcObject = null;
+    audio.loop = true;
+    audio.preload = 'auto';
+    audio.volume = 0.005;
+    if (audio.src !== silentUrl) {
+      audio.src = silentUrl;
+    }
+    if (audio.paused) {
+      void audio.play().catch(() => {});
+    }
+  }
+
+  private async handoffYouTubeToBackgroundAudio(
+    track: Track,
+    resumeSec: number,
+    gen: number,
+  ): Promise<void> {
+    if (!this.isPlaying || this.playGeneration !== gen) return;
+    const candidateIds =
+      this.ytResumeCandidates.length > 0 ? [...this.ytResumeCandidates] : [...this.ytCandidates];
+    this.ytResumeCandidates = candidateIds;
+    this.ytResumePositionSec = Math.max(0, resumeSec);
+    this.ytSuspendedToFallback = true;
+
+    const fallbackUrl =
+      this.ytBackgroundFallbackUrl ||
+      (hasBackendServer()
+        ? buildTrackStreamUrl({
+            videoIds: candidateIds,
+            title: track.title,
+            artist: track.artist,
+            durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
+            mode: 'fallback',
+            fallbackUrl: track.previewUrl,
+          })
+        : '');
+
+    if (isNativeApp() && candidateIds.length > 0) {
+      const cands = await fetchFullTrackDirectAudioCandidates(candidateIds);
+      const first = cands[0];
+      if (first?.url && this.isPlaying && this.playGeneration === gen) {
+        this.stopYtOnly(true);
+        if (
+          this.isAndroidNative() &&
+          (await this.playNativeAudioStream(
+            first.url,
+            track,
+            resumeSec,
+            gen,
+            first.userAgent || NATIVE_VR_USER_AGENT,
+            candidateIds,
+            cands,
+          ))
+        ) {
+          return;
+        }
+        const ok = await this.playHtmlAudioStream(first.url, track, resumeSec, gen, candidateIds);
+        if (ok) return;
+      }
+    }
+
+    if (!this.isPlaying || this.playGeneration !== gen) return;
+    this.stopYtOnly(true);
+
+    if (fallbackUrl) {
+      const ok = await this.playHtmlAudioStream(fallbackUrl, track, resumeSec, gen, candidateIds);
+      if (ok) return;
+    }
+
+    if (!this.isPlaying || this.playGeneration !== gen) return;
+    await this.playPreviewOrSynth(track, resumeSec, gen);
+  }
+
+  private restoreYouTubeFromBackground(): void {
+    if (
+      !this.isPlaying ||
+      this.usingNativeService ||
+      !this.ytSuspendedToFallback ||
+      !this.currentTrack ||
+      this.ytResumeCandidates.length === 0 ||
+      document.hidden
+    ) {
+      return;
+    }
+    const track = this.currentTrack;
+    const gen = this.playGeneration;
+    const candidateIds = [...this.ytResumeCandidates];
+    const totalExpected =
+      track.durationMs > 0 ? Math.round(track.durationMs / 1000) : this.durationSec;
+    const elapsedInFallback = this.usingPreviewStream ? Math.max(0, this.positionSec) : 0;
+    const resumeSec = Math.max(0, Math.floor(this.ytResumePositionSec + elapsedInFallback));
+    this.ytSuspendedToFallback = false;
+
+    if (totalExpected > 10 && resumeSec >= totalExpected - 4) {
+      return;
+    }
+
+    this.holdHtmlAudioSession();
+    void this.ensureYouTubePlayer().then((player) => {
+      if (this.playGeneration !== gen || !this.isPlaying || document.hidden) return;
+      if (player && this.startYouTubePlayback(candidateIds, player, resumeSec, gen)) {
+        return;
+      }
+      void this.playPreviewOrSynth(track, resumeSec, gen);
+    });
+  }
+
   private ensureVisibilityHooks(): void {
     this.ensureNativeEventHook();
     if (this.visibilityHooked || typeof document === 'undefined') return;
     this.visibilityHooked = true;
-    const recoverBackgroundPlayback = () => {
+    const handleVisibilityOrLifecycle = () => {
       if (!this.isPlaying || this.usingNativeService) return;
+      if (document.hidden) {
+        if (this.usingYouTubeStream && this.currentTrack) {
+          let curPos = this.positionSec;
+          try {
+            const ytCur = this.ytPlayer?.getCurrentTime?.();
+            if (typeof ytCur === 'number' && Number.isFinite(ytCur) && ytCur >= 0) {
+              curPos = ytCur;
+            }
+          } catch {
+            // Keep tracked positionSec
+          }
+          this.holdHtmlAudioSession();
+          void this.handoffYouTubeToBackgroundAudio(
+            this.currentTrack,
+            Math.max(0, Math.floor(curPos)),
+            this.playGeneration,
+          );
+          return;
+        }
+        if (this.usingPreviewStream && this.htmlAudio && !this.htmlAudioHoldingSession) {
+          if (this.htmlAudio.paused) {
+            void this.htmlAudio.play().catch(() => {});
+          }
+        } else {
+          if (this.ctx && this.ctx.state !== 'running') {
+            void this.ctx.resume().catch(() => {});
+          }
+          this.holdHtmlAudioSession();
+        }
+        return;
+      }
+
+      if (this.ytSuspendedToFallback && this.ytResumeCandidates.length > 0) {
+        this.restoreYouTubeFromBackground();
+        return;
+      }
       if (this.ctx && this.ctx.state !== 'running') {
         void this.ctx.resume().catch(() => {});
       }
-      if (this.usingPreviewStream && this.htmlAudio) {
+      if (this.usingPreviewStream && this.htmlAudio && !this.htmlAudioHoldingSession) {
         if (this.htmlAudio.paused) {
           void this.htmlAudio.play().catch(() => {});
         }
-      } else {
+      } else if (this.usingYouTubeStream && this.ytPlayer) {
         this.startKeepAlive();
-        if (this.usingYouTubeStream && this.ytPlayer) {
-          try {
-            const st = this.ytPlayer.getPlayerState?.();
-            if (st === 2 || st === -1 || st === 5) {
-              this.ytPlayer.playVideo();
-            }
-          } catch {
-            // Ignore YT state errors
+        try {
+          const st = this.ytPlayer.getPlayerState?.();
+          if (st === 2 || st === -1 || st === 5) {
+            this.ytPlayer.playVideo();
           }
+        } catch {
+          // Ignore YT state errors
         }
       }
     };
-    document.addEventListener('visibilitychange', recoverBackgroundPlayback);
-    window.addEventListener('pageshow', recoverBackgroundPlayback);
-    window.addEventListener('online', recoverBackgroundPlayback);
+    document.addEventListener('visibilitychange', handleVisibilityOrLifecycle);
+    window.addEventListener('pageshow', handleVisibilityOrLifecycle);
+    window.addEventListener('online', handleVisibilityOrLifecycle);
   }
 
   private getSilentWavUrl(): string {
@@ -649,26 +947,17 @@ class SonoraAudioEngine {
   }
 
   private startKeepAlive(): void {
-    if (isNativeApp()) return;
+    if (this.isAndroidNative()) return;
     if (typeof document === 'undefined' || !this.isPlaying || this.usingPreviewStream) return;
-    if (!this.keepAliveAudio) {
-      const ka = new Audio(this.getSilentWavUrl());
-      ka.loop = true;
-      ka.preload = 'auto';
-      // Non-zero tiny volume keeps iOS/Android background media session active with zero audible output
-      ka.volume = 0.01;
-      ka.setAttribute('playsinline', 'true');
-      ka.setAttribute('webkit-playsinline', 'true');
-      this.keepAliveAudio = ka;
-    }
-    if (this.keepAliveAudio.paused) {
-      void this.keepAliveAudio.play().catch(() => {});
-    }
+    this.holdHtmlAudioSession();
   }
 
   private stopKeepAlive(): void {
-    if (this.keepAliveAudio && !this.keepAliveAudio.paused) {
-      this.keepAliveAudio.pause();
+    if (this.htmlAudioHoldingSession && this.htmlAudio) {
+      this.htmlAudioHoldingSession = false;
+      if (!this.htmlAudio.paused) {
+        this.htmlAudio.pause();
+      }
     }
   }
 
@@ -915,44 +1204,13 @@ class SonoraAudioEngine {
           const gen = this.playGeneration;
           const track = this.currentTrack;
           const resumeSec = Math.max(0, Math.floor(this.positionSec));
-          const candidateIds = [...this.ytCandidates];
           this.ytBgFallbackTimer = window.setTimeout(() => {
             this.ytBgFallbackTimer = null;
             if (!this.isPlaying || !this.usingYouTubeStream || this.playGeneration !== gen) return;
             const st = this.ytPlayer?.getPlayerState?.();
             if (st === 1 || st === 3) return;
-            void (async () => {
-              if (isNativeApp() && candidateIds.length > 0) {
-                const cands = await fetchFullTrackDirectAudioCandidates(candidateIds);
-                const first = cands[0];
-                if (
-                  first?.url &&
-                  this.isPlaying &&
-                  this.playGeneration === gen
-                ) {
-                  this.stopYtOnly();
-                  if (
-                    await this.playNativeAudioStream(
-                      first.url,
-                      track,
-                      resumeSec,
-                      gen,
-                      first.userAgent || NATIVE_VR_USER_AGENT,
-                      candidateIds,
-                      cands,
-                    )
-                  ) {
-                    return;
-                  }
-                  const ok = await this.playHtmlAudioStream(first.url, track, resumeSec, gen);
-                  if (ok) return;
-                }
-              }
-              if (!this.isPlaying || this.playGeneration !== gen) return;
-              this.stopYtOnly();
-              void this.playPreviewOrSynth(track, resumeSec, gen);
-            })();
-          }, 900);
+            void this.handoffYouTubeToBackgroundAudio(track, resumeSec, gen);
+          }, 250);
         }
       }
     } else if (state === 3) {
@@ -1042,13 +1300,19 @@ class SonoraAudioEngine {
     this.clearYtBgFallbackTimer();
   }
 
-  private stopYtOnly(): void {
+  private stopYtOnly(preserveFallbackContext = false): void {
     this.clearYtTimers();
     this.usingYouTubeStream = false;
     this.ytHasStartedPlaying = false;
     this.ytAutoResumeAttempts = 0;
     this.ytCandidates = [];
     this.ytCandidateIndex = 0;
+    if (!preserveFallbackContext) {
+      this.ytSuspendedToFallback = false;
+      this.ytResumePositionSec = 0;
+      this.ytResumeCandidates = [];
+      this.ytBackgroundFallbackUrl = '';
+    }
     try {
       this.ytPlayer?.pauseVideo();
     } catch {
@@ -1109,36 +1373,46 @@ class SonoraAudioEngine {
     }
 
     void this.resolveFullTrackIds(track).then(async (ids) => {
-      if (!isNativeApp()) return;
-      if (ids.length > 0) {
-        const cands = await fetchFullTrackDirectAudioCandidates(ids);
-        const best = cands[0];
-        if (best?.url) {
+      if (this.isAndroidNative()) {
+        if (ids.length > 0) {
+          const cands = await fetchFullTrackDirectAudioCandidates(ids);
+          const best = cands[0];
+          if (best?.url) {
+            const payload = {
+              trackId: track.id,
+              title: track.title || 'Sonora',
+              artist: track.artist || '',
+              url: best.url,
+              userAgent: best.userAgent,
+            };
+            this.queuedNextNativePayload = payload;
+            this.pushNextTrackToNative(payload);
+            return;
+          }
+        }
+        const nativeFallbackUrl =
+          track.previewUrl || (await fetchFallbackAudioUrl(track.title, track.artist));
+        if (nativeFallbackUrl) {
           const payload = {
             trackId: track.id,
             title: track.title || 'Sonora',
             artist: track.artist || '',
-            url: best.url,
-            userAgent: best.userAgent,
+            url: nativeFallbackUrl,
+            userAgent: '',
           };
           this.queuedNextNativePayload = payload;
           this.pushNextTrackToNative(payload);
-          return;
         }
+        return;
       }
-      if (track.previewUrl) {
-        const payload = {
-          trackId: track.id,
-          title: track.title || 'Sonora',
-          artist: track.artist || '',
-          url: track.previewUrl,
-          userAgent: '',
-        };
-        this.queuedNextNativePayload = payload;
-        this.pushNextTrackToNative(payload);
+
+      if (hasBackendServer()) {
+        const expectedDur = track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined;
+        const status = await prefetchTrackStreamOnServer(ids, track.title, track.artist, expectedDur);
+        this.prefetchedStreamMap.set(this.getFullTrackCacheKey(track), status);
       }
     });
-    if (!isNativeApp()) {
+    if (!this.isAndroidNative()) {
       void this.ensureYouTubePlayer();
     }
   }
@@ -1222,7 +1496,8 @@ class SonoraAudioEngine {
   public async playTrack(track: Track, startSec = 0): Promise<void> {
     this.ensureVisibilityHooks();
     const gen = ++this.playGeneration;
-    this.stopInternal(true);
+    const isAndroidNative = this.isAndroidNative();
+    this.stopInternal(true, !isAndroidNative);
     this.currentTrack = track;
     this.positionSec = track.isLive ? 0 : Math.max(0, startSec);
     this.durationSec = track.isLive ? 0 : Math.max(10, Math.round(track.durationMs / 1000));
@@ -1230,8 +1505,15 @@ class SonoraAudioEngine {
     this.isPlaying = true;
     this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
 
+    if (!isAndroidNative) {
+      // Unlock & keep the single HTMLAudioElement session alive synchronously inside user tap / ended event
+      this.holdHtmlAudioSession();
+    }
+
+    const expectedDur = track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined;
+
     if (track.source !== 'catalog' && track.source !== 'radio' && track.source !== 'podcast') {
-      if (isNativeApp()) {
+      if (isAndroidNative) {
         // Keep foreground wakelocks active while resolving stream URL
         this.syncAndroidNativeMedia(true, track);
         const videoIds = await this.resolveFullTrackIds(track);
@@ -1266,7 +1548,41 @@ class SonoraAudioEngine {
             if (directOk) return;
             if (this.playGeneration !== gen || !this.isPlaying) return;
           }
+        }
 
+        if (hasBackendServer()) {
+          const proxyAutoUrl = buildTrackStreamUrl({
+            videoIds,
+            title: track.title,
+            artist: track.artist,
+            durationSec: expectedDur,
+            mode: 'auto',
+            fallbackUrl: track.previewUrl,
+          });
+          if (
+            await this.playNativeAudioStream(
+              proxyAutoUrl,
+              track,
+              startSec,
+              gen,
+              'Sonora/1.1',
+              videoIds,
+            )
+          ) {
+            return;
+          }
+        } else if (!track.previewUrl) {
+          const freshFallbackUrl = await fetchFallbackAudioUrl(track.title, track.artist);
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (
+            freshFallbackUrl &&
+            (await this.playNativeAudioStream(freshFallbackUrl, track, startSec, gen, '', videoIds))
+          ) {
+            return;
+          }
+        }
+
+        if (videoIds.length > 0) {
           const player = await this.ensureYouTubePlayer();
           if (this.playGeneration !== gen || !this.isPlaying) return;
           if (player && this.startYouTubePlayback(videoIds, player, startSec, gen)) {
@@ -1274,14 +1590,74 @@ class SonoraAudioEngine {
           }
         }
       } else {
-        // Start keep-alive immediately inside user gesture so iOS/Android keeps background session unlocked
-        this.startKeepAlive();
-        const [videoIds, player] = await Promise.all([
-          this.resolveFullTrackIds(track),
-          this.ensureYouTubePlayer(),
-        ]);
-
+        const videoIdsPromise = this.resolveFullTrackIds(track);
+        const playerPromise = document.hidden ? Promise.resolve(null) : this.ensureYouTubePlayer();
+        const [videoIds, prewarmedPlayer] = await Promise.all([videoIdsPromise, playerPromise]);
         if (this.playGeneration !== gen || !this.isPlaying) return;
+
+        this.ytResumeCandidates = videoIds;
+        this.ytBackgroundFallbackUrl = hasBackendServer()
+          ? buildTrackStreamUrl({
+              videoIds,
+              title: track.title,
+              artist: track.artist,
+              durationSec: expectedDur,
+              mode: 'fallback',
+              fallbackUrl: track.previewUrl,
+            })
+          : track.previewUrl || '';
+
+        if (isNativeApp() && videoIds.length > 0) {
+          const candidates = await fetchFullTrackDirectAudioCandidates(videoIds);
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          const first = candidates[0];
+          if (first?.url) {
+            const directOk = await this.playHtmlAudioStream(
+              first.url,
+              track,
+              startSec,
+              gen,
+              videoIds,
+            );
+            if (directOk) return;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+          }
+        }
+
+        if (hasBackendServer()) {
+          const cacheKey = this.getFullTrackCacheKey(track);
+          const prefetched = this.prefetchedStreamMap.get(cacheKey);
+          if (prefetched?.hasFull !== false) {
+            const fullUrl = buildTrackStreamUrl({
+              videoIds,
+              title: track.title,
+              artist: track.artist,
+              durationSec: expectedDur,
+              mode: 'full',
+            });
+            const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, videoIds);
+            if (fullOk) return;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            this.prefetchedStreamMap.set(cacheKey, {
+              hasFull: false,
+              hasFallback: prefetched?.hasFallback ?? true,
+            });
+            this.holdHtmlAudioSession();
+          }
+        }
+
+        if (document.hidden) {
+          await this.handoffYouTubeToBackgroundAudio(track, startSec, gen);
+          return;
+        }
+
+        const player = prewarmedPlayer ?? (await this.ensureYouTubePlayer());
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+
+        if (document.hidden) {
+          await this.handoffYouTubeToBackgroundAudio(track, startSec, gen);
+          return;
+        }
 
         if (videoIds.length > 0 && player && this.startYouTubePlayback(videoIds, player, startSec, gen)) {
           return;
@@ -1302,96 +1678,65 @@ class SonoraAudioEngine {
     gen: number,
     fallbackVideoIds?: string[],
   ): Promise<boolean> {
-    if (this.playGeneration !== gen || !this.isPlaying) return false;
+    if (this.playGeneration !== gen || !this.isPlaying || !streamUrl) return false;
+    const audio = this.ensurePersistentHtmlAudio();
+    const streamGen = ++this.htmlStreamGen;
+
+    this.htmlAudioHoldingSession = false;
+    this.htmlStreamTrack = track;
+    this.htmlStreamStartSec = startSec;
+    this.htmlStreamFallbackIds = fallbackVideoIds ? [...fallbackVideoIds] : [];
+    this.htmlStreamEstablished = false;
+    this.htmlBgResumeCount = 0;
+    this.htmlSeekApplied = false;
+    this.usingPreviewStream = true;
+
     try {
-      this.stopKeepAlive();
-      if (this.htmlAudio) {
-        this.htmlAudio.pause();
-        this.htmlAudio.src = '';
-        this.htmlAudio = null;
+      const playOutcome = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          audio.removeEventListener('playing', onOk);
+          audio.removeEventListener('canplay', onOk);
+          audio.removeEventListener('error', onErr);
+          resolve(ok);
+        };
+        const onOk = () => done(true);
+        const onErr = () => done(false);
+        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 8500);
+
+        audio.addEventListener('playing', onOk, { once: true });
+        audio.addEventListener('canplay', onOk, { once: true });
+        audio.addEventListener('error', onErr, { once: true });
+
+        audio.srcObject = null;
+        audio.loop = false;
+        audio.preload = 'auto';
+        audio.volume = this.muted ? 0 : this.volume;
+        audio.src = streamUrl;
+        audio.load();
+        void audio.play().catch(() => {
+          window.setTimeout(() => done(false), 60);
+        });
+      });
+
+      if (!playOutcome || this.playGeneration !== gen || !this.isPlaying || this.htmlStreamGen !== streamGen) {
+        if (this.htmlStreamGen === streamGen && !this.htmlAudioHoldingSession) {
+          this.usingPreviewStream = false;
+          this.htmlStreamEstablished = false;
+        }
+        return false;
       }
-      const audio = new Audio();
-      audio.preload = 'auto';
-      audio.setAttribute('playsinline', 'true');
-      audio.setAttribute('webkit-playsinline', 'true');
-      audio.setAttribute('x-webkit-airplay', 'allow');
-      audio.src = streamUrl;
-      audio.volume = this.muted ? 0 : this.volume;
-      this.htmlAudio = audio;
-      this.usingPreviewStream = true;
-      let bgPauseRecovered = false;
-      let failedOnce = false;
 
-      audio.addEventListener('loadedmetadata', () => {
-        if (this.htmlAudio !== audio) return;
-        if (!track.isLive && audio.duration && Number.isFinite(audio.duration) && audio.duration > 0) {
-          this.durationSec = Math.max(1, Math.round(audio.duration));
-          if (startSec > 0 && startSec < this.durationSec) {
-            audio.currentTime = startSec;
-          }
-          this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
-        }
-      });
-      audio.addEventListener('timeupdate', () => {
-        if (this.htmlAudio !== audio) return;
-        this.positionSec = track.isLive ? 0 : audio.currentTime;
-        this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
-      });
-      audio.addEventListener('pause', () => {
-        if (this.htmlAudio !== audio || !this.isPlaying || bgPauseRecovered) return;
-        if (document.hidden) {
-          bgPauseRecovered = true;
-          if (this.htmlAutoResumeTimer !== null) window.clearTimeout(this.htmlAutoResumeTimer);
-          this.htmlAutoResumeTimer = window.setTimeout(() => {
-            this.htmlAutoResumeTimer = null;
-            if (this.htmlAudio === audio && this.isPlaying && audio.paused) {
-              void audio.play().catch(() => {});
-            }
-          }, 160);
-        }
-      });
-      audio.addEventListener('ended', () => {
-        if (this.htmlAudio !== audio) return;
-        if (track.isLive) return;
-        this.isPlaying = false;
-        this.syncAndroidNativeMedia(false, track);
-        this.onEndedCb?.();
-      });
-      audio.addEventListener('error', () => {
-        if (this.htmlAudio !== audio || this.playGeneration !== gen || failedOnce) return;
-        failedOnce = true;
-        if (track.source === 'radio' || track.source === 'podcast') {
-          this.isPlaying = false;
-          this.usingPreviewStream = false;
-          this.syncAndroidNativeMedia(false, track);
-          this.onErrorCb?.(
-            track.source === 'radio'
-              ? 'No se pudo conectar con esta emisora en directo.'
-              : 'No se pudo reproducir este episodio de podcast.',
-          );
-        } else if (fallbackVideoIds && fallbackVideoIds.length > 0 && this.isPlaying) {
-          const resumePos = Math.max(0, Math.floor(this.positionSec || startSec));
-          this.htmlAudio = null;
-          this.usingPreviewStream = false;
-          void this.ensureYouTubePlayer().then((player) => {
-            if (this.playGeneration !== gen || !this.isPlaying) return;
-            if (player && this.startYouTubePlayback(fallbackVideoIds, player, resumePos, gen)) {
-              return;
-            }
-            void this.playPreviewOrSynth(track, resumePos, gen);
-          });
-        }
-      });
-
-      await audio.play();
+      this.htmlStreamEstablished = true;
       return true;
     } catch {
-      if (this.htmlAudio) {
-        this.htmlAudio.pause();
-        this.htmlAudio.src = '';
-        this.htmlAudio = null;
+      if (this.htmlStreamGen === streamGen && !this.htmlAudioHoldingSession) {
+        this.usingPreviewStream = false;
+        this.htmlStreamEstablished = false;
       }
-      this.usingPreviewStream = false;
       return false;
     }
   }
@@ -1404,6 +1749,54 @@ class SonoraAudioEngine {
   ): Promise<void> {
     if (this.playGeneration !== gen || !this.isPlaying) return;
 
+    if (track.source !== 'radio' && track.source !== 'podcast') {
+      if (hasBackendServer()) {
+        const proxyFallbackUrl = buildTrackStreamUrl({
+          videoIds: this.ytResumeCandidates,
+          title: track.title,
+          artist: track.artist,
+          durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
+          mode: 'fallback',
+          fallbackUrl: track.previewUrl,
+        });
+        if (
+          !skipNativePreview &&
+          this.isAndroidNative() &&
+          (await this.playNativeAudioStream(proxyFallbackUrl, track, startSec, gen, 'Sonora/1.1'))
+        ) {
+          return;
+        }
+        const ok = await this.playHtmlAudioStream(
+          proxyFallbackUrl,
+          track,
+          startSec,
+          gen,
+          this.ytResumeCandidates,
+        );
+        if (ok) return;
+      } else if (!track.previewUrl) {
+        const freshUrl = await fetchFallbackAudioUrl(track.title, track.artist);
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+        if (freshUrl) {
+          if (
+            !skipNativePreview &&
+            this.isAndroidNative() &&
+            (await this.playNativeAudioStream(freshUrl, track, startSec, gen, ''))
+          ) {
+            return;
+          }
+          const ok = await this.playHtmlAudioStream(
+            freshUrl,
+            track,
+            startSec,
+            gen,
+            this.ytResumeCandidates,
+          );
+          if (ok) return;
+        }
+      }
+    }
+
     if (track.previewUrl) {
       let streamUrl = track.previewUrl;
       if (isNativeApp() && track.source === 'radio') {
@@ -1412,7 +1805,7 @@ class SonoraAudioEngine {
       }
       if (
         !skipNativePreview &&
-        isNativeApp() &&
+        this.isAndroidNative() &&
         (await this.playNativeAudioStream(streamUrl, track, startSec, gen, ''))
       ) {
         return;
@@ -1467,7 +1860,7 @@ class SonoraAudioEngine {
       } catch {
         // Ignore
       }
-    } else if (this.usingPreviewStream && this.htmlAudio) {
+    } else if (this.usingPreviewStream && this.htmlAudio && !this.htmlAudioHoldingSession) {
       this.htmlAudio.pause();
     } else {
       this.clearTimers();
@@ -1491,6 +1884,15 @@ class SonoraAudioEngine {
     }
     this.syncAndroidNativeMedia(true, this.currentTrack);
     if (this.usingYouTubeStream && this.ytPlayer) {
+      if (document.hidden && this.currentTrack) {
+        this.holdHtmlAudioSession();
+        void this.handoffYouTubeToBackgroundAudio(
+          this.currentTrack,
+          Math.max(0, Math.floor(this.positionSec || startSec)),
+          this.playGeneration,
+        );
+        return;
+      }
       this.startKeepAlive();
       try {
         this.ytPlayer.playVideo();
@@ -1498,8 +1900,8 @@ class SonoraAudioEngine {
       } catch {
         if (fallbackTrack) void this.playTrack(fallbackTrack, startSec);
       }
-    } else if (this.usingPreviewStream && this.htmlAudio) {
-      this.stopKeepAlive();
+    } else if (this.usingPreviewStream && this.htmlAudio && !this.htmlAudioHoldingSession) {
+      this.htmlBgResumeCount = 0;
       void this.htmlAudio.play().catch(() => {
         if (
           this.currentTrack?.source === 'radio' ||
@@ -1564,7 +1966,7 @@ class SonoraAudioEngine {
         // Ignore
       }
     }
-    if (this.htmlAudio) {
+    if (this.htmlAudio && !this.htmlAudioHoldingSession) {
       this.htmlAudio.volume = this.muted ? 0 : this.volume;
     }
     if (this.masterGain && this.ctx) {
@@ -1791,7 +2193,7 @@ class SonoraAudioEngine {
     this.clearSynthTimer();
   }
 
-  private stopInternal(keepNativeService = false): void {
+  private stopInternal(keepNativeService = false, preserveHtmlSession = false): void {
     this.clearTimers();
     this.clearNativePollTimer();
     if (this.usingNativeService) {
@@ -1808,18 +2210,23 @@ class SonoraAudioEngine {
       }
     }
     this.stopYtOnly();
-    this.stopKeepAlive();
     this.nextSynthNoteTime = 0;
     if (this.htmlAutoResumeTimer !== null) {
       window.clearTimeout(this.htmlAutoResumeTimer);
       this.htmlAutoResumeTimer = null;
     }
-    if (this.htmlAudio) {
-      this.htmlAudio.pause();
-      this.htmlAudio.src = '';
-      this.htmlAudio = null;
-    }
+    this.htmlStreamTrack = null;
+    this.htmlStreamEstablished = false;
     this.usingPreviewStream = false;
+    if (!preserveHtmlSession) {
+      this.stopKeepAlive();
+      this.htmlAudioHoldingSession = false;
+      if (this.htmlAudio) {
+        this.htmlAudio.pause();
+        this.htmlAudio.removeAttribute('src');
+        this.htmlAudio.load();
+      }
+    }
   }
 }
 
