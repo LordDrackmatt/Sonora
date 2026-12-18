@@ -1,0 +1,11 @@
+{
+  "appId": "com.sonora.music",
+  "appName": "Sonora",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
