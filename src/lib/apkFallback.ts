@@ -67,6 +67,15 @@ export function getNativePlatform(): 'android' | 'ios' | 'web' {
   }
 }
 
+export function isMobileWebBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+}
+
 export function getApiBaseUrl(): string {
   const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
   if (configured) return configured.replace(/\/+$/, '');
@@ -153,31 +162,52 @@ export function buildTrackStreamUrl(opts: {
   return apiUrl(`/api/catalog/track-stream?${params.toString()}`);
 }
 
-export async function prefetchTrackStreamOnServer(
+export async function resolveTrackStreamOnServer(
   videoIds: string[],
   title: string,
   artist: string,
   durationSec?: number,
-): Promise<{ hasFull: boolean; hasFallback: boolean }> {
-  if (!hasBackendServer()) return { hasFull: false, hasFallback: false };
+  fallbackUrl?: string,
+): Promise<{ hasFull: boolean; hasFallback: boolean; streamMode: 'full' | 'fallback' | 'none' }> {
+  if (!hasBackendServer()) return { hasFull: false, hasFallback: false, streamMode: 'none' };
   try {
     const params = new URLSearchParams({ title, artist });
     if (videoIds.length > 0) params.set('ids', videoIds.slice(0, 3).join(','));
     if (durationSec && durationSec > 0) {
       params.set('durationSec', String(Math.round(durationSec)));
     }
-    const resp = await fetch(apiUrl(`/api/catalog/prefetch-stream?${params.toString()}`), {
-      signal: AbortSignal.timeout(4500),
+    if (fallbackUrl) {
+      params.set('fallbackUrl', fallbackUrl);
+    }
+    const resp = await fetch(apiUrl(`/api/catalog/resolve-stream?${params.toString()}`), {
+      signal: AbortSignal.timeout(5500),
     });
-    if (!resp.ok) return { hasFull: false, hasFallback: false };
-    const data = (await resp.json()) as { hasFull?: boolean; hasFallback?: boolean };
+    if (!resp.ok) return { hasFull: false, hasFallback: false, streamMode: 'none' };
+    const data = (await resp.json()) as {
+      hasFull?: boolean;
+      hasFallback?: boolean;
+      streamMode?: 'full' | 'fallback' | 'none';
+    };
+    const hasFull = Boolean(data.hasFull);
+    const hasFallback = Boolean(data.hasFallback);
     return {
-      hasFull: Boolean(data.hasFull),
-      hasFallback: Boolean(data.hasFallback),
+      hasFull,
+      hasFallback,
+      streamMode: data.streamMode ?? (hasFull ? 'full' : hasFallback ? 'fallback' : 'none'),
     };
   } catch {
-    return { hasFull: false, hasFallback: false };
+    return { hasFull: false, hasFallback: false, streamMode: 'none' };
   }
+}
+
+export async function prefetchTrackStreamOnServer(
+  videoIds: string[],
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<{ hasFull: boolean; hasFallback: boolean }> {
+  const res = await resolveTrackStreamOnServer(videoIds, title, artist, durationSec);
+  return { hasFull: res.hasFull, hasFallback: res.hasFallback };
 }
 
 export async function fetchFallbackAudioUrl(
