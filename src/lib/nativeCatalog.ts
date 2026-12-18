@@ -1806,68 +1806,271 @@ export async function resolveFullTrackNative(
 }
 
 export const NATIVE_VR_USER_AGENT =
-  'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+  'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
-const directAudioUrlCache = new Map<string, { ts: number; url: string }>();
+const NATIVE_IOS_USER_AGENT =
+  'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 
-export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<string | null> {
-  if (!isNative() || videoIds.length === 0) return null;
-  for (const videoId of videoIds.slice(0, 3)) {
-    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) continue;
-    const cached = directAudioUrlCache.get(videoId);
-    if (cached && Date.now() - cached.ts < 2 * 60 * 60 * 1000) {
-      return cached.url;
+const NATIVE_ANDROID_USER_AGENT =
+  'com.google.android.youtube/20.10.38 (Linux; U; Android 14; es_ES) gzip';
+
+export interface NativeAudioCandidate {
+  url: string;
+  userAgent: string;
+  videoId: string;
+}
+
+const directAudioCandidatesCache = new Map<
+  string,
+  { ts: number; candidates: NativeAudioCandidate[] }
+>();
+
+let cachedYtVisitor: { ts: number; visitorData: string; apiKey: string } | null = null;
+
+async function getYouTubeVisitorContext(sampleVideoId?: string): Promise<{
+  visitorData: string;
+  apiKey: string;
+}> {
+  if (cachedYtVisitor && Date.now() - cachedYtVisitor.ts < 30 * 60 * 1000) {
+    return cachedYtVisitor;
+  }
+  const targetUrl = sampleVideoId
+    ? `https://www.youtube.com/embed/${encodeURIComponent(sampleVideoId)}`
+    : 'https://www.youtube.com/embed/dQw4w9WgXcQ';
+  try {
+    const res = await httpRequestText(targetUrl, {
+      headers: { 'User-Agent': UA_HEADER, 'Accept-Language': 'es-ES,es;q=0.9' },
+      timeoutMs: 2800,
+    });
+    if (res.ok && res.text) {
+      const apiKey = res.text.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1] || '';
+      const visitorData = res.text.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] || '';
+      if (apiKey || visitorData) {
+        cachedYtVisitor = { ts: Date.now(), visitorData, apiKey };
+        return cachedYtVisitor;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return { visitorData: '', apiKey: '' };
+}
+
+interface InnertubePlayerResponse {
+  playabilityStatus?: { status?: string };
+  streamingData?: {
+    hlsManifestUrl?: string;
+    adaptiveFormats?: Array<{ mimeType?: string; bitrate?: number; url?: string; itag?: number }>;
+    formats?: Array<{ mimeType?: string; bitrate?: number; url?: string; itag?: number }>;
+  };
+}
+
+function extractCandidatesFromPlayerResponse(
+  res: InnertubePlayerResponse | null,
+  videoId: string,
+  userAgent: string,
+): NativeAudioCandidate[] {
+  if (!res || res.playabilityStatus?.status !== 'OK') return [];
+  const out: NativeAudioCandidate[] = [];
+  const seen = new Set<string>();
+  const pushUrl = (url?: string) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, userAgent, videoId });
+  };
+
+  const adaptive = res.streamingData?.adaptiveFormats ?? [];
+  const audioMp4 = adaptive
+    .filter((f) => Boolean(f.url) && /^audio\/mp4/i.test(f.mimeType || ''))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  const audioWebm = adaptive
+    .filter((f) => Boolean(f.url) && /^audio\/webm/i.test(f.mimeType || ''))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  const progressive = (res.streamingData?.formats ?? [])
+    .filter((f) => Boolean(f.url) && /mp4/i.test(f.mimeType || ''))
+    .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+
+  for (const f of audioMp4.slice(0, 2)) pushUrl(f.url);
+  if (res.streamingData?.hlsManifestUrl) {
+    pushUrl(res.streamingData.hlsManifestUrl);
+  }
+  for (const f of audioWebm.slice(0, 1)) pushUrl(f.url);
+  for (const f of progressive.slice(0, 1)) pushUrl(f.url);
+  return out;
+}
+
+export async function resolveNativeDirectAudioCandidates(
+  videoIds: string[],
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || videoIds.length === 0) return [];
+  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 3);
+  if (validIds.length === 0) return [];
+
+  const { visitorData, apiKey } = await getYouTubeVisitorContext(validIds[0]);
+  const playerBase = apiKey
+    ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(apiKey)}&prettyPrint=false`
+    : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+
+  const clients: Array<{
+    ua: string;
+    headers?: Record<string, string>;
+    client: Record<string, unknown>;
+    thirdParty?: Record<string, unknown>;
+  }> = [
+    {
+      ua: NATIVE_VR_USER_AGENT,
+      headers: {
+        'X-YouTube-Client-Name': '28',
+        'X-YouTube-Client-Version': '1.60.19',
+      },
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32,
+        hl: 'es',
+        gl: 'ES',
+        ...(visitorData ? { visitorData } : {}),
+      },
+    },
+    {
+      ua: NATIVE_IOS_USER_AGENT,
+      headers: {
+        'X-YouTube-Client-Name': '5',
+        'X-YouTube-Client-Version': '20.10.4',
+      },
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+        hl: 'es',
+        gl: 'ES',
+        ...(visitorData ? { visitorData } : {}),
+      },
+    },
+    {
+      ua: NATIVE_ANDROID_USER_AGENT,
+      headers: {
+        'X-YouTube-Client-Name': '3',
+        'X-YouTube-Client-Version': '20.10.38',
+      },
+      client: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        androidSdkVersion: 34,
+        hl: 'es',
+        gl: 'ES',
+        ...(visitorData ? { visitorData } : {}),
+      },
+    },
+    {
+      ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+      client: {
+        clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+        clientVersion: '2.0',
+        hl: 'es',
+        gl: 'ES',
+        ...(visitorData ? { visitorData } : {}),
+      },
+      thirdParty: { embedUrl: 'https://www.youtube.com/' },
+    },
+  ];
+
+  const collected: NativeAudioCandidate[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const videoId of validIds) {
+    const cached = directAudioCandidatesCache.get(videoId);
+    if (cached && Date.now() - cached.ts < 90 * 60 * 1000 && cached.candidates.length > 0) {
+      for (const c of cached.candidates) {
+        if (!seenUrls.has(c.url)) {
+          seenUrls.add(c.url);
+          collected.push(c);
+        }
+      }
+      if (collected.length > 0) return collected;
     }
 
-    const res = await fetchJsonSafe<{
-      playabilityStatus?: { status?: string };
-      streamingData?: {
-        adaptiveFormats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
-        formats?: Array<{ mimeType?: string; bitrate?: number; url?: string }>;
-      };
-    }>('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST',
-      headers: {
+    const perVideo: NativeAudioCandidate[] = [];
+    for (const cfg of clients) {
+      const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'User-Agent': NATIVE_VR_USER_AGENT,
-      },
-      body: JSON.stringify({
-        context: {
-          client: {
-            clientName: 'ANDROID_VR',
-            clientVersion: '1.56.21',
-            deviceMake: 'Oculus',
-            deviceModel: 'Quest 3',
-            androidSdkVersion: 32,
-            hl: 'es',
-            gl: 'ES',
-          },
-        },
-        videoId,
-        contentCheckOk: true,
-        racyCheckOk: true,
-      }),
-      timeoutMs: 4200,
-    });
+        'User-Agent': cfg.ua,
+        ...(cfg.headers || {}),
+        ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+      };
+      const context: Record<string, unknown> = { client: cfg.client };
+      if (cfg.thirdParty) context.thirdParty = cfg.thirdParty;
 
-    if (res?.playabilityStatus?.status !== 'OK') continue;
-    const formats = [
-      ...(res.streamingData?.adaptiveFormats ?? []),
-      ...(res.streamingData?.formats ?? []),
-    ];
-    const audioMp4 = formats
-      .filter((f) => Boolean(f.url) && /^audio\/mp4/i.test(f.mimeType || ''))
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    const audioWebm = formats
-      .filter((f) => Boolean(f.url) && /^audio\/webm/i.test(f.mimeType || ''))
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    const pick = audioMp4[0]?.url || audioWebm[0]?.url;
-    if (pick) {
-      directAudioUrlCache.set(videoId, { ts: Date.now(), url: pick });
-      return pick;
+      const res = await fetchJsonSafe<InnertubePlayerResponse>(playerBase, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          context,
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        timeoutMs: 3800,
+      });
+
+      const found = extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
+      if (found.length > 0) {
+        perVideo.push(...found);
+        break;
+      }
+    }
+
+    if (perVideo.length > 0) {
+      directAudioCandidatesCache.set(videoId, { ts: Date.now(), candidates: perVideo });
+      for (const c of perVideo) {
+        if (!seenUrls.has(c.url)) {
+          seenUrls.add(c.url);
+          collected.push(c);
+        }
+      }
+      return collected;
     }
   }
-  return null;
+
+  return collected;
+}
+
+export async function resolveNativeDirectAudioUrl(videoIds: string[]): Promise<string | null> {
+  const candidates = await resolveNativeDirectAudioCandidates(videoIds);
+  return candidates[0]?.url ?? null;
+}
+
+export async function resolvePlayableRadioStreamNative(rawUrl: string): Promise<string> {
+  const url = (rawUrl || '').trim();
+  if (!isNative() || !url) return url;
+  const lower = url.split('?')[0].toLowerCase();
+  if (!lower.endsWith('.pls') && !lower.endsWith('.m3u')) {
+    return url;
+  }
+  try {
+    const res = await httpRequestText(url, { timeoutMs: 3500 });
+    if (!res.ok || !res.text) return url;
+    const lines = res.text.split(/\r?\n/).map((l) => l.trim());
+    for (const line of lines) {
+      if (!line || line.startsWith('#')) continue;
+      if (lower.endsWith('.pls')) {
+        const m = line.match(/^File\d+=(https?:\/\/.+)$/i);
+        if (m?.[1]) return m[1].trim();
+      } else if (/^https?:\/\//i.test(line)) {
+        return line;
+      }
+    }
+  } catch {
+    // Keep original URL on failure
+  }
+  return url;
 }
 
 const NON_MUSIC_CHANNEL_RE =

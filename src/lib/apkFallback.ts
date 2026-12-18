@@ -21,10 +21,13 @@ import {
   importSpotifyNative,
   NATIVE_VR_USER_AGENT,
   resolveFullTrackNative,
+  resolveNativeDirectAudioCandidates,
   resolveNativeDirectAudioUrl,
+  resolvePlayableRadioStreamNative,
   searchCatalogNative,
   type ArtistReleaseHint,
   type ImportedPlaylistPayload,
+  type NativeAudioCandidate,
   type NewReleaseItem,
   type RecommendedStyleGroup,
   type SearchAlbumResult,
@@ -36,6 +39,7 @@ export { NATIVE_VR_USER_AGENT };
 export type {
   ArtistReleaseHint,
   ImportedPlaylistPayload,
+  NativeAudioCandidate,
   NewReleaseItem,
   RecommendedStyleGroup,
   SearchAlbumResult,
@@ -79,6 +83,11 @@ export function resolveRadioStreamUrl(streamUrl: string): string {
   return streamUrl;
 }
 
+export async function resolvePlayableRadioUrlNative(streamUrl: string): Promise<string> {
+  if (!isNativeApp()) return streamUrl;
+  return resolvePlayableRadioStreamNative(streamUrl);
+}
+
 export async function fetchFullTrackVideoIds(
   title: string,
   artist: string,
@@ -106,6 +115,17 @@ export async function fetchFullTrackVideoIds(
   }
 
   return resolveFullTrackNative(title, artist, durationSec);
+}
+
+export async function fetchFullTrackDirectAudioCandidates(
+  videoIds: string[],
+): Promise<NativeAudioCandidate[]> {
+  if (!isNativeApp() || videoIds.length === 0) return [];
+  try {
+    return await resolveNativeDirectAudioCandidates(videoIds);
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchFullTrackDirectAudioUrl(videoIds: string[]): Promise<string | null> {
