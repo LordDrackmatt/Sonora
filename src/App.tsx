@@ -827,7 +827,10 @@ export default function App() {
     fbUser,
   };
 
+  const shuffleNextIdRef = useRef<string | null>(null);
+
   const playTrackNow = useCallback((track: Track, contextList?: Track[]) => {
+    shuffleNextIdRef.current = null;
     setTracksById((prev) => (prev[track.id] ? prev : { ...prev, [track.id]: track }));
     if (contextList && contextList.length > 0) {
       setPlaybackContext(contextList);
@@ -875,7 +878,10 @@ export default function App() {
     if (state.shuffle) {
       const candidates = list.filter((t) => t.id !== state.currentTrackId);
       const pool = candidates.length > 0 ? candidates : list;
-      const pick = pool[Math.floor(Math.random() * pool.length)];
+      const plannedId = shuffleNextIdRef.current;
+      shuffleNextIdRef.current = null;
+      const planned = plannedId ? pool.find((t) => t.id === plannedId) : undefined;
+      const pick = planned || pool[Math.floor(Math.random() * pool.length)];
       if (pick) playTrackNow(pick, list);
       return;
     }
@@ -1113,7 +1119,7 @@ export default function App() {
     ) {
       return;
     }
-    if (!currentTrack || currentTrack.isLive || durationSec <= 0) {
+    if (!currentTrack || currentTrack.isLive || !Number.isFinite(durationSec) || durationSec <= 0) {
       try {
         navigator.mediaSession.setPositionState();
       } catch {
@@ -1122,10 +1128,12 @@ export default function App() {
       return;
     }
     try {
+      const safeDur = Math.max(1, durationSec);
+      const safePos = Number.isFinite(positionSec) ? Math.max(0, Math.min(safeDur, positionSec)) : 0;
       navigator.mediaSession.setPositionState({
-        duration: Math.max(1, durationSec),
+        duration: safeDur,
         playbackRate: isPlaying ? 1 : 0,
-        position: Math.max(0, Math.min(durationSec, positionSec)),
+        position: safePos,
       });
     } catch {
       // Ignore invalid position state on transitional frames
@@ -1699,8 +1707,17 @@ export default function App() {
     if (shuffle && playbackContext.length > 1 && queue.length === 0) {
       const pool = playbackContext.filter((t) => t.id !== currentTrackId);
       if (pool.length > 0) {
-        nextTrack = pool[0];
+        const existing = shuffleNextIdRef.current
+          ? pool.find((t) => t.id === shuffleNextIdRef.current)
+          : undefined;
+        const chosen = existing || pool[Math.floor(Math.random() * pool.length)];
+        shuffleNextIdRef.current = chosen.id;
+        nextTrack = chosen;
+      } else {
+        shuffleNextIdRef.current = null;
       }
+    } else {
+      shuffleNextIdRef.current = null;
     }
     audioEngine.prefetchTrack(nextTrack ?? null);
   }, [isPlaying, queue, upcomingContext, playbackContext, repeatMode, shuffle, currentTrack, currentTrackId]);
