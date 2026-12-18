@@ -232,6 +232,9 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import android.util.Base64;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
@@ -257,6 +260,7 @@ public class SonoraMediaService extends Service {
     public static final String EXTRA_VOLUME = "volume";
     public static final String EXTRA_MUTED = "muted";
     public static final String EXTRA_IS_LIVE = "isLive";
+    public static final String EXTRA_LOOP = "loop";
     public static final String EXTRA_GENERATION = "generation";
     public static final String EXTRA_SEEK_SEC = "seekSec";
 
@@ -294,6 +298,7 @@ public class SonoraMediaService extends Service {
     private float currentVolume = 0.78f;
     private boolean currentMuted = false;
     private boolean currentIsLive = false;
+    private boolean currentLoop = false;
     private boolean readyNotifiedForGen = false;
 
     private static volatile String queuedNextUrl = "";
@@ -484,7 +489,8 @@ public class SonoraMediaService extends Service {
                         acquireLocks();
                         promoteForeground(true);
                         updateMediaSessionState(PlaybackState.STATE_BUFFERING, 0L);
-                        playMediaItemOnExo(nextUrl, nextUa, 0.0, false, newGen);
+                        boolean nextIsLoop = nextUrl.startsWith("data:audio/wav;base64,");
+                        playMediaItemOnExo(nextUrl, nextUa, 0.0, false, nextIsLoop, newGen);
                         notifyEvent("next_started", newGen, nextTrackId != null ? nextTrackId : "");
                     } else {
                         if (cachedDurationMs > 0) cachedPositionMs = cachedDurationMs;
@@ -579,8 +585,9 @@ public class SonoraMediaService extends Service {
                 float vol = intent.getFloatExtra(EXTRA_VOLUME, currentVolume);
                 boolean muted = intent.getBooleanExtra(EXTRA_MUTED, currentMuted);
                 boolean isLive = intent.getBooleanExtra(EXTRA_IS_LIVE, false);
+                boolean loop = intent.getBooleanExtra(EXTRA_LOOP, false);
                 long gen = intent.getLongExtra(EXTRA_GENERATION, activeGeneration);
-                playUrlInternal(url, ua, t, a, startSec, vol, muted, isLive, gen);
+                playUrlInternal(url, ua, t, a, startSec, vol, muted, isLive, loop, gen);
                 break;
             }
             case ACTION_PREPARE: {
@@ -659,12 +666,29 @@ public class SonoraMediaService extends Service {
         boolean isLive,
         long gen
     ) {
+        boolean autoLoop = url != null && url.trim().startsWith("data:audio/wav;base64,");
+        playUrlInternal(url, ua, title, artist, startSec, vol, muted, isLive, autoLoop, gen);
+    }
+
+    public void playUrlInternal(
+        String url,
+        String ua,
+        String title,
+        String artist,
+        double startSec,
+        float vol,
+        boolean muted,
+        boolean isLive,
+        boolean loop,
+        long gen
+    ) {
         if (title != null && !title.trim().isEmpty()) currentTitle = title.trim();
         else currentTitle = "Sonora";
         currentArtist = artist != null ? artist.trim() : "";
         currentVolume = Math.max(0f, Math.min(1f, vol));
         currentMuted = muted;
         currentIsLive = isLive;
+        currentLoop = loop;
         activeGeneration = gen;
         activePlaying = true;
         nativePlayerActive = true;
@@ -676,10 +700,17 @@ public class SonoraMediaService extends Service {
         acquireLocks();
         promoteForeground(true);
         updateMediaSessionState(PlaybackState.STATE_BUFFERING, cachedPositionMs);
-        playMediaItemOnExo(url, ua, startSec, isLive, gen);
+        playMediaItemOnExo(url, ua, startSec, isLive, loop, gen);
     }
 
-    private void playMediaItemOnExo(String url, String ua, double startSec, boolean isLive, final long myGen) {
+    private void playMediaItemOnExo(
+        String url,
+        String ua,
+        double startSec,
+        boolean isLive,
+        boolean loop,
+        final long myGen
+    ) {
         if (url == null || url.trim().isEmpty()) {
             nativePlayerActive = false;
             errorGeneration = myGen;
@@ -692,14 +723,45 @@ public class SonoraMediaService extends Service {
             applyVolumeToPlayer();
 
             String cleanUrl = url.trim();
-            MediaItem.Builder itemBuilder = new MediaItem.Builder().setUri(Uri.parse(cleanUrl));
+            Uri itemUri;
+            boolean effectiveLoop = loop;
+            if (cleanUrl.startsWith("data:audio/wav;base64,")) {
+                effectiveLoop = true;
+                String b64 = cleanUrl.substring("data:audio/wav;base64,".length());
+                byte[] wavBytes = Base64.decode(b64, Base64.DEFAULT);
+                File cacheDir = getCacheDir();
+                File[] oldFiles = cacheDir.listFiles((dir, name) -> name.startsWith("sonora_synth_loop_") && name.endsWith(".wav"));
+                if (oldFiles != null) {
+                    for (File old : oldFiles) {
+                        old.delete();
+                    }
+                }
+                File wavFile = new File(cacheDir, "sonora_synth_loop_" + myGen + ".wav");
+                try (FileOutputStream fos = new FileOutputStream(wavFile)) {
+                    fos.write(wavBytes);
+                }
+                itemUri = Uri.fromFile(wavFile);
+            } else {
+                itemUri = Uri.parse(cleanUrl);
+            }
+
+            currentLoop = effectiveLoop;
+            MediaItem.Builder itemBuilder = new MediaItem.Builder().setUri(itemUri);
             String lower = cleanUrl.toLowerCase(Locale.US);
-            if (lower.contains(".m3u8") || lower.contains("hls_playlist") || lower.contains("/manifest/hls")) {
+            if (
+                lower.contains(".m3u8")
+                    || lower.contains("hls_playlist")
+                    || lower.contains("/manifest/hls")
+                    || (lower.contains("sndcdn.com") && lower.contains("/playlist"))
+            ) {
                 itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8);
             } else if (lower.contains(".mpd") || lower.contains("/manifest/dash")) {
                 itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD);
             }
-            long initialPosMs = (!isLive && startSec > 0.5) ? Math.round(startSec * 1000.0) : C.TIME_UNSET;
+            exoPlayer.setRepeatMode((effectiveLoop && !isLive) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+            long initialPosMs = (!isLive && !effectiveLoop && startSec > 0.5)
+                ? Math.round(startSec * 1000.0)
+                : C.TIME_UNSET;
             exoPlayer.setMediaItem(itemBuilder.build(), initialPosMs);
             exoPlayer.setPlayWhenReady(activePlaying);
             exoPlayer.prepare();
@@ -1112,6 +1174,17 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
         return getContext();
     }
 
+    private void startForegroundServiceSafe(Context ctx, Intent intent) {
+        try {
+            ContextCompat.startForegroundService(ctx, intent);
+        } catch (Exception ex) {
+            try {
+                ctx.startService(intent);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     private long startOrPlayUrl(
         String url,
         String title,
@@ -1120,16 +1193,18 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
         double startSec,
         float volume,
         boolean muted,
-        boolean isLive
+        boolean isLive,
+        boolean loop
     ) {
         final long gen = SonoraMediaService.nextGeneration();
         SonoraMediaService.setPlayingFlag(true);
+        final boolean effectiveLoop = loop || (url != null && url.trim().startsWith("data:audio/wav;base64,"));
         runOnUi(() -> {
             Context ctx = resolveContext();
             if (ctx == null) return;
             SonoraMediaService inst = SonoraMediaService.getInstance();
             if (inst != null) {
-                inst.playUrlInternal(url, userAgent, title, artist, startSec, volume, muted, isLive, gen);
+                inst.playUrlInternal(url, userAgent, title, artist, startSec, volume, muted, isLive, effectiveLoop, gen);
             } else {
                 Intent intent = new Intent(ctx, SonoraMediaService.class);
                 intent.setAction(SonoraMediaService.ACTION_PLAY_URL);
@@ -1141,8 +1216,9 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
                 intent.putExtra(SonoraMediaService.EXTRA_VOLUME, volume);
                 intent.putExtra(SonoraMediaService.EXTRA_MUTED, muted);
                 intent.putExtra(SonoraMediaService.EXTRA_IS_LIVE, isLive);
+                intent.putExtra(SonoraMediaService.EXTRA_LOOP, effectiveLoop);
                 intent.putExtra(SonoraMediaService.EXTRA_GENERATION, gen);
-                ContextCompat.startForegroundService(ctx, intent);
+                startForegroundServiceSafe(ctx, intent);
             }
         });
         return gen;
@@ -1161,7 +1237,7 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
                 intent.setAction(SonoraMediaService.ACTION_PREPARE);
                 intent.putExtra(SonoraMediaService.EXTRA_TITLE, title != null ? title : "Sonora");
                 intent.putExtra(SonoraMediaService.EXTRA_ARTIST, artist != null ? artist : "");
-                ContextCompat.startForegroundService(ctx, intent);
+                startForegroundServiceSafe(ctx, intent);
             }
         });
     }
@@ -1175,7 +1251,10 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
             } else if (ctx != null) {
                 Intent intent = new Intent(ctx, SonoraMediaService.class);
                 intent.setAction(SonoraMediaService.ACTION_PAUSE);
-                ctx.startService(intent);
+                try {
+                    ctx.startService(intent);
+                } catch (Exception ignored) {
+                }
             }
         });
     }
@@ -1189,7 +1268,7 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
             } else if (ctx != null) {
                 Intent intent = new Intent(ctx, SonoraMediaService.class);
                 intent.setAction(SonoraMediaService.ACTION_RESUME);
-                ContextCompat.startForegroundService(ctx, intent);
+                startForegroundServiceSafe(ctx, intent);
             }
         });
     }
@@ -1220,7 +1299,8 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
         float volume = volumeBox != null ? volumeBox : 0.78f;
         boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
         boolean isLive = Boolean.TRUE.equals(call.getBoolean("isLive", false));
-        long gen = startOrPlayUrl(url, title, artist, userAgent, startSec, volume, muted, isLive);
+        boolean loop = Boolean.TRUE.equals(call.getBoolean("loop", false));
+        long gen = startOrPlayUrl(url, title, artist, userAgent, startSec, volume, muted, isLive, loop);
         JSObject ret = new JSObject();
         ret.put("generation", gen);
         call.resolve(ret);
@@ -1356,7 +1436,8 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
             boolean muted,
             boolean isLive
         ) {
-            return startOrPlayUrl(url, title, artist, userAgent, startSec, volume, muted, isLive);
+            boolean autoLoop = url != null && url.trim().startsWith("data:audio/wav;base64,");
+            return startOrPlayUrl(url, title, artist, userAgent, startSec, volume, muted, isLive, autoLoop);
         }
 
         @JavascriptInterface
