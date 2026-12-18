@@ -262,6 +262,7 @@ export default function App() {
   const [loadingRecommendedStyles, setLoadingRecommendedStyles] = useState(true);
   const [selectedHomeStyle, setSelectedHomeStyle] = useState<string>('rock');
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [styleMenuAlignRight, setStyleMenuAlignRight] = useState(true);
   const styleMenuRef = useRef<HTMLDivElement>(null);
   const [newReleases, setNewReleases] = useState<
     Array<{
@@ -2929,7 +2930,11 @@ export default function App() {
                     <div ref={styleMenuRef} className="relative">
                       <button
                         type="button"
-                        onClick={() => setStyleMenuOpen((o) => !o)}
+                        onClick={() => {
+                          const rect = styleMenuRef.current?.getBoundingClientRect();
+                          setStyleMenuAlignRight(rect ? rect.right >= 260 : false);
+                          setStyleMenuOpen((o) => !o);
+                        }}
                         className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-full bg-[#242424] hover:bg-[#303030] border border-white/15 text-white transition-colors"
                       >
                         <span>
@@ -2946,7 +2951,11 @@ export default function App() {
                       </button>
 
                       {styleMenuOpen && (
-                        <div className="absolute right-0 mt-2 w-60 max-h-64 overflow-y-auto bg-[#282828] border border-white/15 rounded-lg shadow-2xl py-1 z-30">
+                        <div
+                          className={`absolute ${
+                            styleMenuAlignRight ? 'right-0' : 'left-0'
+                          } mt-2 w-60 max-w-[calc(100vw-2rem)] max-h-64 overflow-y-auto bg-[#282828] border border-white/15 rounded-lg shadow-2xl py-1 z-30`}
+                        >
                           <button
                             type="button"
                             onClick={() => {
