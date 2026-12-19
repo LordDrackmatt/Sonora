@@ -2135,23 +2135,35 @@ function hasUnwantedNativeFullVariant(wantTitle: string, candidateRawTitle: stri
 const SC_CLIENT_ID_STORAGE_KEY = 'sonora_sc_client_id_v1';
 let inflightScClientIdPromise: Promise<string | null> | null = null;
 
-async function getSoundCloudClientIdNative(): Promise<string | null> {
-  if (nativeScClientCache.id && Date.now() - nativeScClientCache.ts < 12 * 60 * 60 * 1000) {
-    return nativeScClientCache.id;
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = window.localStorage.getItem(SC_CLIENT_ID_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { id?: string; ts?: number };
-        if (parsed.id && parsed.ts && Date.now() - parsed.ts < 12 * 60 * 60 * 1000) {
-          nativeScClientCache.id = parsed.id;
-          nativeScClientCache.ts = parsed.ts;
-          return parsed.id;
-        }
+async function getSoundCloudClientIdNative(forceRefresh = false): Promise<string | null> {
+  if (forceRefresh) {
+    nativeScClientCache.id = '';
+    nativeScClientCache.ts = 0;
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem(SC_CLIENT_ID_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors
       }
-    } catch {
-      // Ignore storage errors
+    }
+  } else {
+    if (nativeScClientCache.id && Date.now() - nativeScClientCache.ts < 12 * 60 * 60 * 1000) {
+      return nativeScClientCache.id;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(SC_CLIENT_ID_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { id?: string; ts?: number };
+          if (parsed.id && parsed.ts && Date.now() - parsed.ts < 12 * 60 * 60 * 1000) {
+            nativeScClientCache.id = parsed.id;
+            nativeScClientCache.ts = parsed.ts;
+            return parsed.id;
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
     }
   }
   if (inflightScClientIdPromise) return inflightScClientIdPromise;
@@ -2223,14 +2235,11 @@ async function resolveSoundCloudCandidatesNative(
     wantLiveSc ? 'live' : 'studio'
   }`;
   const cached = nativeScCandidatesCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 12 * 60 * 1000 && cached.candidates.length > 0) {
+  if (cached && Date.now() - cached.ts < 20 * 60 * 1000 && cached.candidates.length > 0) {
     return cached.candidates;
   }
   const inflight = inflightScCandidates.get(cacheKey);
   if (inflight) return inflight;
-
-  const clientId = await getSoundCloudClientIdNative();
-  if (!clientId) return [];
 
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
@@ -2337,12 +2346,29 @@ async function resolveSoundCloudCandidatesNative(
       return scored;
     };
 
+    let activeClientId = await getSoundCloudClientIdNative(false);
+    if (!activeClientId) return [];
+
     const fetchScQuery = async (q: string): Promise<NativeScTrackItem[]> => {
-      const sr = await fetchJsonSafe<{ collection?: NativeScTrackItem[] }>(
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=30&client_id=${encodeURIComponent(clientId)}`,
-        { timeoutMs: 3500 },
-      );
-      return sr?.collection ?? [];
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!activeClientId) return [];
+        const res = await httpRequestText(
+          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=50&client_id=${encodeURIComponent(activeClientId)}`,
+          { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 3200 },
+        );
+        if (res.status === 401 || res.status === 403) {
+          activeClientId = await getSoundCloudClientIdNative(true);
+          continue;
+        }
+        if (!res.ok || !res.text) return [];
+        try {
+          const parsed = JSON.parse(res.text) as { collection?: NativeScTrackItem[] };
+          return parsed.collection ?? [];
+        } catch {
+          return [];
+        }
+      }
+      return [];
     };
 
     const run = (async (): Promise<NativeAudioCandidate[]> => {
@@ -2352,12 +2378,14 @@ async function resolveSoundCloudCandidatesNative(
           scored = scoreItems(await fetchScQuery(cleanTitle));
         }
 
-        const top = scored.slice(0, 3);
+        const top = scored.slice(0, 4);
+        const cidForResolve = activeClientId;
+        if (!cidForResolve) return [];
         const resolvedList = await Promise.all(
           top.map(async (cand) => {
             const uJson = await fetchJsonSafe<{ url?: string }>(
-              `${cand.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
-              { timeoutMs: 2800 },
+              `${cand.transcodingUrl}?client_id=${encodeURIComponent(cidForResolve)}`,
+              { timeoutMs: 2600 },
             );
             if (!uJson?.url || /\/preview\b/i.test(uJson.url)) return null;
             return {

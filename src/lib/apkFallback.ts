@@ -196,9 +196,12 @@ export async function resolveTrackStreamOnServer(
       params.set('fallbackUrl', fallbackUrl);
     }
     const resp = await fetch(apiUrl(`/api/catalog/resolve-stream?${params.toString()}`), {
-      signal: AbortSignal.timeout(6500),
+      signal: AbortSignal.timeout(3800),
     });
-    if (!resp.ok) return { hasFull: false, hasFallback: false, streamMode: 'none' };
+    const ct = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ct.includes('application/json')) {
+      return { hasFull: false, hasFallback: false, streamMode: 'none' };
+    }
     const data = (await resp.json()) as {
       hasFull?: boolean;
       hasFallback?: boolean;
