@@ -4831,7 +4831,7 @@ export async function fetchLyricsNative(
   }
 
   let bestRecord: LrcRecord | null = null;
-  let bestScore = -999;
+  let bestScore = 0;
   for (const c of candidates) {
     const sc = scoreCandidate(c);
     if (sc > bestScore) {
