@@ -4653,21 +4653,12 @@ async function resolveSoundCloudProgressiveFull(
       if (!uJson.url || /\/preview\b/i.test(uJson.url)) continue;
 
       if (cand.transcoding.protocol === 'progressive') {
-        const probe = await fetch(uJson.url, {
-          headers: { Range: 'bytes=0-1' },
-          signal: AbortSignal.timeout(1800),
-        });
-        const cr = probe.headers.get('content-range') || '';
-        const totalBytes = Number(cr.split('/')[1] || probe.headers.get('content-length') || '0');
-        await probe.body?.cancel().catch(() => undefined);
-        if (totalBytes > 700000) {
-          return {
-            url: uJson.url,
-            userAgent: 'Sonora/1.1',
-            mimeType: cand.transcoding.mimeType,
-            isFull: true,
-          };
-        }
+        return {
+          url: uJson.url,
+          userAgent: 'Sonora/1.1',
+          mimeType: cand.transcoding.mimeType,
+          isFull: true,
+        };
       } else {
         return {
           url: uJson.url,
@@ -4970,6 +4961,15 @@ async function resolveServerFullTrackStream(
   durationSec?: number,
 ): Promise<ResolvedServerAudioStream | null> {
   const trackKey = `${normalizeMatchKey(title)}::${normalizeArtistKey(artist)}`;
+  const winnerKey = `winner::${trackKey}`;
+  const cachedWinner = serverYtStreamCache.get(winnerKey);
+  if (
+    cachedWinner?.stream &&
+    Date.now() - cachedWinner.ts < 20 * 60 * 1000
+  ) {
+    return cachedWinner.stream;
+  }
+
   const scKey = `sc::${trackKey}`;
   const audKey = `aud::${trackKey}`;
   const biliKey = `bili::${trackKey}`;
@@ -5024,10 +5024,14 @@ async function resolveServerFullTrackStream(
       if (graceTimer) clearTimeout(graceTimer);
       if (nonDirectGraceTimer) clearTimeout(nonDirectGraceTimer);
       clearTimeout(hardTimer);
-      resolve(pickBest());
+      const best = pickBest();
+      if (best) {
+        serverYtStreamCache.set(winnerKey, { ts: Date.now(), stream: best });
+      }
+      resolve(best);
     };
 
-    const hardTimer = setTimeout(finish, 3600);
+    const hardTimer = setTimeout(finish, 2600);
 
     const onResult = (slot: 'yt' | 'sc' | 'aud' | 'bili', stream: ResolvedServerAudioStream | null) => {
       if (finished) return;
@@ -5044,9 +5048,9 @@ async function resolveServerFullTrackStream(
 
       const bestSoFar = pickBest();
       if (bestSoFar && !bestSoFar.isHls && !bestSoFar.isDashBuffer && !graceTimer) {
-        graceTimer = setTimeout(finish, 150);
+        graceTimer = setTimeout(finish, 100);
       } else if (bestSoFar && !graceTimer && !nonDirectGraceTimer) {
-        nonDirectGraceTimer = setTimeout(finish, 850);
+        nonDirectGraceTimer = setTimeout(finish, 500);
       }
     };
 
@@ -5178,6 +5182,7 @@ const handleResolveOrPrefetchStream: express.RequestHandler = async (req, res) =
         hasFull: true,
         hasFallback: true,
         streamMode: 'full',
+        isDirect: !fullStream.isHls && !fullStream.isDashBuffer,
       });
       return;
     }
@@ -5190,9 +5195,10 @@ const handleResolveOrPrefetchStream: express.RequestHandler = async (req, res) =
       hasFull: false,
       hasFallback,
       streamMode: hasFallback ? 'fallback' : 'none',
+      isDirect: hasFallback,
     });
   } catch {
-    res.json({ hasFull: false, hasFallback: false, streamMode: 'none' });
+    res.json({ hasFull: false, hasFallback: false, streamMode: 'none', isDirect: false });
   }
 };
 
@@ -5301,7 +5307,19 @@ app.all('/api/catalog/track-stream', async (req, res) => {
 
   try {
     let effectiveDurationSec = durationSec;
-    if (videoIds.length === 0 && mode !== 'fallback' && title && Date.now() >= serverYtBotBlockedUntil) {
+    const trackWinnerCacheKey = `winner::${normalizeMatchKey(title)}::${normalizeArtistKey(artist)}`;
+    const hasCachedWinner =
+      mode !== 'fallback' &&
+      title &&
+      Boolean(serverYtStreamCache.get(trackWinnerCacheKey)?.stream) &&
+      Date.now() - (serverYtStreamCache.get(trackWinnerCacheKey)?.ts ?? 0) < 20 * 60 * 1000;
+    if (
+      !hasCachedWinner &&
+      videoIds.length === 0 &&
+      mode !== 'fallback' &&
+      title &&
+      Date.now() >= serverYtBotBlockedUntil
+    ) {
       const searched = await searchFullTrackIdsServer(title, artist, durationSec || 0).catch(() => ({
         videoIds: [] as string[],
         durationSec: undefined as number | undefined,
@@ -5410,6 +5428,7 @@ app.all('/api/catalog/track-stream', async (req, res) => {
       await upstream.body?.cancel().catch(() => undefined);
       if (videoIds.length > 0) serverYtStreamCache.delete(videoIds.join(','));
       const trackCacheKey = `${normalizeMatchKey(title)}::${normalizeArtistKey(artist)}`;
+      serverYtStreamCache.delete(`winner::${trackCacheKey}`);
       serverYtStreamCache.delete(`sc::${trackCacheKey}`);
       serverYtStreamCache.delete(`aud::${trackCacheKey}`);
       serverYtStreamCache.delete(`bili::${trackCacheKey}`);
