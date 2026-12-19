@@ -1819,6 +1819,16 @@ export default function App() {
       shuffleNextIdRef.current = null;
     }
     audioEngine.prefetchTrack(nextTrack ?? null);
+    const curIdx = playbackContext.findIndex((t) => t.id === currentTrackId);
+    if (curIdx > 0) {
+      audioEngine.warmTrack(playbackContext[curIdx - 1]);
+    } else if (playbackContext.length > 1) {
+      audioEngine.warmTrack(playbackContext[playbackContext.length - 1]);
+    }
+    const secondNext = queue[1] ?? upcomingContext[1] ?? null;
+    if (secondNext && secondNext.id !== nextTrack?.id) {
+      audioEngine.warmTrack(secondNext);
+    }
   }, [isPlaying, queue, upcomingContext, playbackContext, repeatMode, shuffle, currentTrack, currentTrackId]);
 
   // Radio stations loader
