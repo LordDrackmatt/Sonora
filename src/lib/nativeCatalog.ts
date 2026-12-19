@@ -1582,23 +1582,34 @@ export async function resolveFullTrackNative(
   const primaryArtist =
     rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
   const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle;
+  const normWantRaw = normalizeClassificationText(rawTitle);
+  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normWantRaw,
+  );
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
     expectedDuration > 0 ? Math.round(expectedDuration / 10) : 0
-  }`;
+  }::${wantLive ? 'live' : 'studio'}`;
 
   const cached = fullTrackCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
     return cached.videoIds;
   }
 
-  const normWantRaw = normalizeClassificationText(rawTitle);
-  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|unplugged|acustico|acoustic)\b/i.test(
-    normWantRaw,
-  );
   const wantRemix = /\b(remix|mix|rework|dub|version)\b/i.test(normWantRaw);
   const wantAltAudio = /\b(karaoke|instrumental|cover|tributo|tribute|piano)\b/i.test(normWantRaw);
   const targetTitleNorm = normalizeMatchKey(cleanTitle);
   const targetArtistNorm = normalizeMatchKey(primaryArtist);
+
+  const LIVE_TITLE_RE =
+    /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|festival|unplugged|tiny\s+desk|bootleg|live\s+at|live\s+from|live\s+in|live\s+on|live\s+session|en\s+gira|gira\s+\d{4}|tour\s+\d{4}|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|bbc\s+session|kexp|soundcheck)\b/i;
+  const LIVE_CHANNEL_RE =
+    /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|concierto|festival)\b/i;
+
+  const isLiveVideoCandidate = (titleText: string, channelText: string): boolean => {
+    const nt = normalizeClassificationText(titleText || '');
+    const nc = normalizeClassificationText(channelText || '');
+    return LIVE_TITLE_RE.test(nt) || LIVE_CHANNEL_RE.test(nc);
+  };
 
   interface CandidateVideo {
     videoId: string;
@@ -1606,16 +1617,18 @@ export async function resolveFullTrackNative(
     channel: string;
     durationSec?: number;
     isMusicShelf: boolean;
+    isLive: boolean;
     score: number;
   }
 
-  const scoreCandidate = (cand: Omit<CandidateVideo, 'score'>): number => {
+  const scoreCandidate = (cand: Omit<CandidateVideo, 'score' | 'isLive'>): number => {
     let score = cand.isMusicShelf ? 30 : 10;
     const rawCandTitle = cand.title || '';
     const normCandFull = normalizeClassificationText(rawCandTitle);
     const cleanCandNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle);
     const candTitleNorm = normalizeMatchKey(rawCandTitle);
     const candChannelNorm = normalizeMatchKey(cand.channel || '');
+    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '');
 
     if (
       !wantAltAudio &&
@@ -1628,11 +1641,11 @@ export async function resolveFullTrackNative(
     if (!wantRemix && /\b(remix|hardcore mix|dj mix|mashup)\b/i.test(normCandFull)) {
       score -= 45;
     }
-    if (!wantLive && /\b(live|directo|en directo|en vivo|ao vivo|concierto)\b/i.test(normCandFull)) {
-      score -= 38;
+    if (!wantLive && candIsLive) {
+      score -= 220;
     }
-    if (wantLive && /\b(live|directo|en directo|en vivo|ao vivo)\b/i.test(normCandFull)) {
-      score += 20;
+    if (wantLive && candIsLive) {
+      score += 30;
     }
 
     if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
@@ -1746,7 +1759,11 @@ export async function resolveFullTrackNative(
       const durText = metaParts.find((p) => /^\d+(?::\d{2}){1,2}$/.test(p));
       const durationSec = parseDurationTextToSec(durText);
       const base = { videoId: vid, title, channel, durationSec, isMusicShelf: true };
-      candidatesById.set(vid, { ...base, score: scoreCandidate(base) });
+      candidatesById.set(vid, {
+        ...base,
+        isLive: isLiveVideoCandidate(title, channel),
+        score: scoreCandidate(base),
+      });
     }
 
     const bestYtmScore = Array.from(candidatesById.values()).reduce(
@@ -1803,15 +1820,19 @@ export async function resolveFullTrackNative(
             continue;
           }
           const base = { videoId: vid, title, channel, durationSec, isMusicShelf: false };
-          candidatesById.set(vid, { ...base, score: scoreCandidate(base) });
+          candidatesById.set(vid, {
+            ...base,
+            isLive: isLiveVideoCandidate(title, channel),
+            score: scoreCandidate(base),
+          });
         }
       }
     }
 
-    const sorted = Array.from(candidatesById.values())
-      .filter((c) => c.score >= 10)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+    const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 10);
+    const studioOnly = !wantLive ? allPassing.filter((c) => !c.isLive) : [];
+    const candidatePool = studioOnly.length > 0 ? studioOnly : allPassing;
+    const sorted = candidatePool.sort((a, b) => b.score - a.score).slice(0, 4);
 
     let finalList: string[];
     if (isNative()) {
@@ -1970,10 +1991,25 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'guitar',
   'violin',
   'live',
+  'directo',
   'en vivo',
   'en directo',
+  'ao vivo',
+  'dal vivo',
   'concert',
   'concierto',
+  'en concierto',
+  'in concert',
+  'festival',
+  'gira',
+  'unplugged',
+  'tiny desk',
+  'bootleg',
+  'live session',
+  'live at',
+  'live in',
+  'live from',
+  'live on',
   'lofi',
   'lo fi',
   'hardstyle',
@@ -2180,7 +2216,12 @@ async function resolveSoundCloudCandidatesNative(
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
-  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+  const wantLiveSc = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normalizeClassificationText(title),
+  );
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
+    wantLiveSc ? 'live' : 'studio'
+  }`;
   const cached = nativeScCandidatesCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 12 * 60 * 1000 && cached.candidates.length > 0) {
     return cached.candidates;
@@ -2225,6 +2266,9 @@ async function resolveSoundCloudCandidatesNative(
         }
         if (!expectedDurationSec && durMs > 460000) continue;
         if (hasUnwantedNativeScVariant(title, item.title)) continue;
+        if (!wantLiveSc && item.user?.username && hasUnwantedNativeScVariant(title, item.user.username)) {
+          continue;
+        }
         const titleMatch = matchesNativeSoundCloudTitle(
           cleanTitle,
           item.title,
@@ -2359,7 +2403,12 @@ async function resolveAudiusCandidatesNative(
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
-  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}`;
+  const wantLiveAud = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normalizeClassificationText(title),
+  );
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
+    wantLiveAud ? 'live' : 'studio'
+  }`;
   const cached = nativeAudiusCandidatesCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 25 * 60 * 1000 && cached.candidates.length > 0) {
     return cached.candidates;
@@ -2398,6 +2447,13 @@ async function resolveAudiusCandidatesNative(
           continue;
         }
         if (hasUnwantedNativeFullVariant(title, item.title)) continue;
+        if (
+          !wantLiveAud &&
+          item.user?.name &&
+          hasUnwantedNativeScVariant(title, item.user.name)
+        ) {
+          continue;
+        }
         const stripped = stripEditorialBracketsNative(item.title) || item.title;
         const titleMatch = matchesNativeSoundCloudTitle(
           cleanTitle,
@@ -4650,8 +4706,19 @@ export async function fetchArtistInfoNative(rawName: string): Promise<ArtistBioM
 }
 
 function parseLrcText(lrc: string): LyricLine[] {
+  let offsetMs = 0;
+  const rawLines = lrc.split(/\r?\n/);
+  for (const rawLine of rawLines) {
+    const offsetMatch = rawLine.match(/\[offset:\s*([+-]?\d+)\s*\]/i);
+    if (offsetMatch) {
+      offsetMs = Number(offsetMatch[1]) || 0;
+      break;
+    }
+  }
+  const offsetSec = offsetMs / 1000;
+
   const lines: LyricLine[] = [];
-  for (const rawLine of lrc.split(/\r?\n/)) {
+  for (const rawLine of rawLines) {
     const matches = Array.from(rawLine.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g));
     if (matches.length === 0) continue;
     const text = rawLine.replace(/\[[^\]]+\]/g, '').trim();
@@ -4660,7 +4727,7 @@ function parseLrcText(lrc: string): LyricLine[] {
       const mins = Number(m[1]);
       const secs = Number(m[2]);
       const msPart = m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0;
-      const timeSec = Math.round((mins * 60 + secs + msPart) * 100) / 100;
+      const timeSec = Math.max(0, Math.round((mins * 60 + secs + msPart + offsetSec) * 100) / 100);
       lines.push({ timeSec, text });
     }
   }
@@ -4675,15 +4742,60 @@ export async function fetchLyricsNative(
 ): Promise<{ synced: boolean; lines: LyricLine[]; plainLines: string[] }> {
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
   const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim() || artist;
-  const cacheKey = `${normalizeMatchKey(primaryArtist)}::${normalizeMatchKey(cleanTitle)}`;
+  const roundedDur = durationSec && durationSec > 35 ? Math.round(durationSec) : 0;
+  const cacheKey = `${normalizeMatchKey(primaryArtist)}::${normalizeMatchKey(cleanTitle)}::${roundedDur > 0 ? Math.round(roundedDur / 3) : 0}`;
   const cached = lyricsCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 24 * 60 * 60 * 1000) return cached.data;
 
   type LrcRecord = {
     trackName?: string;
     artistName?: string;
+    albumName?: string;
+    duration?: number;
     syncedLyrics?: string;
     plainLyrics?: string;
+  };
+
+  const scoreCandidate = (item: LrcRecord): number => {
+    const itT = normalizeMatchKey(cleanLyricsTrackTitle(item.trackName || ''));
+    const targetT = normalizeMatchKey(cleanTitle);
+    const itA = item.artistName || '';
+    const titleExact = itT === targetT;
+    const titleLoose =
+      !titleExact && (itT.includes(targetT) || targetT.includes(itT)) && itT.length > 0 && targetT.length > 0;
+    if (!titleExact && !titleLoose) return -1000;
+
+    const artistMatch =
+      artistNamesMatch(itA, primaryArtist) ||
+      normalizeArtistKey(itA).includes(normalizeArtistKey(primaryArtist)) ||
+      normalizeArtistKey(primaryArtist).includes(normalizeArtistKey(itA));
+    if (!artistMatch) return -1000;
+
+    let score = titleExact ? 100 : 50;
+    if (album && item.albumName && normalizeMatchKey(item.albumName) === normalizeMatchKey(album)) {
+      score += 35;
+    }
+    if (roundedDur > 0 && typeof item.duration === 'number' && item.duration > 35) {
+      const diff = Math.abs(item.duration - roundedDur);
+      if (diff <= 1.5) score += 120;
+      else if (diff <= 3.5) score += 85;
+      else if (diff <= 6) score += 40;
+      else if (diff <= 12) score -= 25;
+      else score -= 110;
+    }
+    if (item.syncedLyrics) score += 60;
+    else if (item.plainLyrics) score += 10;
+    else return -1000;
+
+    // Avoid live/acoustic/remix versions unless explicitly requested in the title
+    const rawTarget = title.toLowerCase();
+    const rawItem = (item.trackName || '').toLowerCase();
+    for (const tag of ['live', 'en vivo', 'directo', 'acoustic', 'acústic', 'remix', 'instrumental', 'karaoke', 'sped up', 'slowed']) {
+      if (rawItem.includes(tag) && !rawTarget.includes(tag)) {
+        score -= 80;
+      }
+    }
+    return score;
   };
 
   const tryGet = async (t: string, a: string, al?: string, dur?: number) => {
@@ -4693,40 +4805,44 @@ export async function fetchLyricsNative(
     return fetchJsonSafe<LrcRecord>(`https://lrclib.net/api/get?${p.toString()}`, { timeoutMs: 2600 });
   };
 
-  const trySearch = async (t: string, a: string) => {
+  const trySearch = async (t: string, a: string): Promise<LrcRecord[]> => {
     const list = await fetchJsonSafe<LrcRecord[]>(
       `https://lrclib.net/api/search?q=${encodeURIComponent(`${t} ${a}`)}`,
       { timeoutMs: 2600 },
     );
-    if (!Array.isArray(list)) return null;
-    const targetT = normalizeMatchKey(t);
-    const matched = list.filter((item) => {
-      const itT = normalizeMatchKey(cleanLyricsTrackTitle(item.trackName || ''));
-      const itA = item.artistName || '';
-      return (
-        (itT === targetT || itT.includes(targetT) || targetT.includes(itT)) &&
-        (artistNamesMatch(itA, a) || normalizeArtistKey(itA).includes(normalizeArtistKey(a)))
-      );
-    });
-    const pool = matched.length > 0 ? matched : list;
-    return pool.find((x) => Boolean(x.syncedLyrics)) ?? pool.find((x) => Boolean(x.plainLyrics)) ?? null;
+    return Array.isArray(list) ? list : [];
   };
 
-  const [exactWithAlbum, searchHit] = await Promise.all([
-    tryGet(cleanTitle, primaryArtist, album, durationSec),
+  const [exactWithAlbum, exactNoAlbum, searchList] = await Promise.all([
+    tryGet(cleanTitle, primaryArtist, album, roundedDur || undefined),
+    album ? tryGet(cleanTitle, primaryArtist, undefined, roundedDur || undefined) : Promise.resolve(null),
     trySearch(cleanTitle, primaryArtist),
   ]);
 
-  let record =
-    (exactWithAlbum && (exactWithAlbum.syncedLyrics || exactWithAlbum.plainLyrics)
-      ? exactWithAlbum
-      : null) ??
-    (searchHit && (searchHit.syncedLyrics || searchHit.plainLyrics) ? searchHit : null);
-  if (!record) record = await tryGet(cleanTitle, primaryArtist);
+  const candidates: LrcRecord[] = [];
+  if (exactWithAlbum && (exactWithAlbum.syncedLyrics || exactWithAlbum.plainLyrics)) {
+    candidates.push(exactWithAlbum);
+  }
+  if (exactNoAlbum && (exactNoAlbum.syncedLyrics || exactNoAlbum.plainLyrics)) {
+    candidates.push(exactNoAlbum);
+  }
+  for (const item of searchList) {
+    if (item && (item.syncedLyrics || item.plainLyrics)) candidates.push(item);
+  }
 
-  const lines = record?.syncedLyrics ? parseLrcText(record.syncedLyrics) : [];
-  let plainLines = record?.plainLyrics
-    ? record.plainLyrics.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  let bestRecord: LrcRecord | null = null;
+  let bestScore = -999;
+  for (const c of candidates) {
+    const sc = scoreCandidate(c);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestRecord = c;
+    }
+  }
+
+  const lines = bestRecord?.syncedLyrics ? parseLrcText(bestRecord.syncedLyrics) : [];
+  let plainLines = bestRecord?.plainLyrics
+    ? bestRecord.plainLyrics.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     : [];
 
   if (lines.length === 0 && plainLines.length === 0) {
