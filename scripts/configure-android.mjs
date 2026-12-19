@@ -620,6 +620,7 @@ public class SonoraMediaService extends Service {
                 nativePlayerActive = false;
                 errorGeneration = myGen;
                 String msg = error != null ? error.getErrorCodeName() : "exo_error";
+                Log.e("SonoraMedia", "onPlayerError gen=" + myGen + " code=" + msg, error);
                 notifyEvent("error", myGen, "exo_" + msg);
             }
         });
@@ -834,7 +835,7 @@ public class SonoraMediaService extends Service {
             }
 
             currentLoop = effectiveLoop;
-            queuedNextMediaId = "";
+            clearNextTrackInternalOnlyFields();
             MediaSource primarySource = buildMediaSourceForUrl(itemUri, cleanUrl, currentUserAgent, "sonora_curr:" + myGen);
             exoPlayer.setRepeatMode((effectiveLoop && !isLive) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
             long initialPosMs = (!isLive && !effectiveLoop && startSec > 0.5)
@@ -844,6 +845,7 @@ public class SonoraMediaService extends Service {
             exoPlayer.setPlayWhenReady(activePlaying);
             exoPlayer.prepare();
         } catch (Exception ex) {
+            Log.e("SonoraMedia", "playMediaItemOnExo failed: " + ex.getMessage(), ex);
             nativePrepared = false;
             nativePlayerActive = false;
             errorGeneration = myGen;
