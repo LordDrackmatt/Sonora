@@ -220,7 +220,9 @@ import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -234,6 +236,7 @@ import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
 import android.util.Base64;
 import android.util.Log;
 import java.io.File;
@@ -305,11 +308,13 @@ public class SonoraMediaService extends Service {
     private boolean currentLoop = false;
     private boolean readyNotifiedForGen = false;
 
+    private static final Handler SERVICE_MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile String queuedNextUrl = "";
     private static volatile String queuedNextUa = "";
     private static volatile String queuedNextTitle = "";
     private static volatile String queuedNextArtist = "";
     private static volatile String queuedNextTrackId = "";
+    private static volatile String queuedNextMediaId = "";
 
     public static long nextGeneration() {
         long g = GEN_COUNTER.incrementAndGet();
@@ -364,6 +369,10 @@ public class SonoraMediaService extends Service {
         queuedNextArtist = artist != null ? artist.trim() : "";
         queuedNextUa = ua != null ? ua.trim() : "";
         queuedNextTrackId = trackId != null ? trackId.trim() : "";
+        final SonoraMediaService inst = activeInstance;
+        if (inst != null) {
+            SERVICE_MAIN_HANDLER.post(inst::syncQueuedNextToExo);
+        }
     }
 
     public static void clearNextTrackStatic() {
@@ -372,6 +381,11 @@ public class SonoraMediaService extends Service {
         queuedNextArtist = "";
         queuedNextUa = "";
         queuedNextTrackId = "";
+        queuedNextMediaId = "";
+        final SonoraMediaService inst = activeInstance;
+        if (inst != null) {
+            SERVICE_MAIN_HANDLER.post(inst::trimExtraQueuedItems);
+        }
     }
 
     public static long getDurationMs() {
@@ -546,6 +560,55 @@ public class SonoraMediaService extends Service {
                     promoteForeground(true);
                     updateMediaSessionState(PlaybackState.STATE_PLAYING, getPositionMs());
                     notifyEvent("remote_play", activeGeneration, null);
+                }
+            }
+
+            @Override
+            public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+                if (!nativePlayerActive || mediaItem == null) return;
+                if (
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                        && queuedNextMediaId != null
+                        && !queuedNextMediaId.isEmpty()
+                        && queuedNextMediaId.equals(mediaItem.mediaId)
+                ) {
+                    String nextTitle = queuedNextTitle;
+                    String nextArtist = queuedNextArtist;
+                    String nextUa = queuedNextUa;
+                    String nextTrackId = queuedNextTrackId;
+                    clearNextTrackInternalOnlyFields();
+
+                    long newGen = nextGeneration();
+                    autoTrackId = nextTrackId != null ? nextTrackId : "";
+                    autoTrackGen = newGen;
+                    currentTitle = nextTitle != null && !nextTitle.isEmpty() ? nextTitle : "Sonora";
+                    currentArtist = nextArtist != null ? nextArtist : "";
+                    currentUserAgent = nextUa != null ? nextUa : "";
+                    currentIsLive = false;
+                    currentLoop = false;
+                    activePlaying = true;
+                    nativePlayerActive = true;
+                    readyNotifiedForGen = false;
+                    cachedPositionMs = 0L;
+                    if (exoPlayer != null) {
+                        long d = exoPlayer.getDuration();
+                        if (d != C.TIME_UNSET && d > 0) {
+                            cachedDurationMs = d;
+                        }
+                        try {
+                            int idx = exoPlayer.getCurrentMediaItemIndex();
+                            if (idx > 0) {
+                                exoPlayer.removeMediaItems(0, idx);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    nativePrepared = true;
+                    acquireLocks();
+                    promoteForeground(true);
+                    updateMediaSessionState(PlaybackState.STATE_PLAYING, 0L);
+                    refreshNotification(true);
+                    notifyEvent("next_started", newGen, nextTrackId != null ? nextTrackId : "");
                 }
             }
 
@@ -771,24 +834,13 @@ public class SonoraMediaService extends Service {
             }
 
             currentLoop = effectiveLoop;
-            MediaItem.Builder itemBuilder = new MediaItem.Builder().setUri(itemUri);
-            String lower = cleanUrl.toLowerCase(Locale.US);
-            if (
-                lower.contains(".m3u8")
-                    || lower.contains("hls_playlist")
-                    || lower.contains("/manifest/hls")
-                    || lower.contains("/hls/")
-                    || ((lower.contains("sndcdn.com") || lower.contains("soundcloud.cloud")) && lower.contains("/playlist"))
-            ) {
-                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8);
-            } else if (lower.contains(".mpd") || lower.contains("/manifest/dash")) {
-                itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD);
-            }
+            queuedNextMediaId = "";
+            MediaSource primarySource = buildMediaSourceForUrl(itemUri, cleanUrl, currentUserAgent, "sonora_curr:" + myGen);
             exoPlayer.setRepeatMode((effectiveLoop && !isLive) ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
             long initialPosMs = (!isLive && !effectiveLoop && startSec > 0.5)
                 ? Math.round(startSec * 1000.0)
                 : C.TIME_UNSET;
-            exoPlayer.setMediaItem(itemBuilder.build(), initialPosMs);
+            exoPlayer.setMediaSource(primarySource, initialPosMs);
             exoPlayer.setPlayWhenReady(activePlaying);
             exoPlayer.prepare();
         } catch (Exception ex) {
@@ -796,6 +848,74 @@ public class SonoraMediaService extends Service {
             nativePlayerActive = false;
             errorGeneration = myGen;
             notifyEvent("error", myGen, ex.getMessage());
+        }
+    }
+
+    private MediaSource buildMediaSourceForUrl(Uri itemUri, String rawUrl, String ua, String mediaId) {
+        final String effectiveUa = (ua != null && !ua.trim().isEmpty())
+            ? ua.trim()
+            : "Sonora/1.1 (Linux; Android)";
+        DataSource.Factory httpFactory = () -> new DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12000)
+            .setReadTimeoutMs(20000)
+            .setDefaultRequestProperties(Collections.singletonMap("Accept", "*/*"))
+            .setUserAgent(effectiveUa)
+            .createDataSource();
+        DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(getApplicationContext(), httpFactory);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
+        MediaItem.Builder itemBuilder = new MediaItem.Builder().setUri(itemUri).setMediaId(mediaId);
+        String lower = rawUrl != null ? rawUrl.toLowerCase(Locale.US) : "";
+        if (
+            lower.contains(".m3u8")
+                || lower.contains("hls_playlist")
+                || lower.contains("/manifest/hls")
+                || lower.contains("/hls/")
+                || ((lower.contains("sndcdn.com") || lower.contains("soundcloud.cloud")) && lower.contains("/playlist"))
+        ) {
+            itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8);
+        } else if (lower.contains(".mpd") || lower.contains("/manifest/dash")) {
+            itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD);
+        }
+        return mediaSourceFactory.createMediaSource(itemBuilder.build());
+    }
+
+    private void clearNextTrackInternalOnlyFields() {
+        queuedNextUrl = "";
+        queuedNextTitle = "";
+        queuedNextArtist = "";
+        queuedNextUa = "";
+        queuedNextTrackId = "";
+        queuedNextMediaId = "";
+    }
+
+    private void trimExtraQueuedItems() {
+        if (exoPlayer == null) return;
+        try {
+            int curIdx = Math.max(0, exoPlayer.getCurrentMediaItemIndex());
+            if (exoPlayer.getMediaItemCount() > curIdx + 1) {
+                exoPlayer.removeMediaItems(curIdx + 1, exoPlayer.getMediaItemCount());
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void syncQueuedNextToExo() {
+        if (exoPlayer == null || !nativePlayerActive || currentIsLive || currentLoop) return;
+        try {
+            trimExtraQueuedItems();
+            String nextUrl = queuedNextUrl;
+            if (nextUrl == null || nextUrl.isEmpty() || nextUrl.startsWith("data:audio/wav;base64,")) {
+                queuedNextMediaId = "";
+                return;
+            }
+            if (exoPlayer.getMediaItemCount() < 1) return;
+            String mediaId = "sonora_next:" + (queuedNextTrackId != null ? queuedNextTrackId : "") + ":" + System.currentTimeMillis();
+            MediaSource nextSource = buildMediaSourceForUrl(Uri.parse(nextUrl), nextUrl, queuedNextUa, mediaId);
+            queuedNextMediaId = mediaId;
+            exoPlayer.addMediaSource(nextSource);
+        } catch (Exception ignored) {
+            queuedNextMediaId = "";
         }
     }
 
