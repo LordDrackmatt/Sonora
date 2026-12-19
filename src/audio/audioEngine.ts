@@ -1,6 +1,7 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   buildTrackStreamUrl,
+  fetchAltTrackDirectAudioCandidates,
   fetchFallbackAudioUrl,
   fetchFullTrackDirectAudioCandidates,
   fetchFullTrackVideoIds,
@@ -233,12 +234,19 @@ class SonoraAudioEngine {
   private synthAnchorMs = 0;
   private synthAnchorPosSec = 0;
   private synthLoopCache = new Map<string, { blobUrl: string; dataUri: string; loopSec: number }>();
+  private prefetchedNativeCandidates = new Map<
+    string,
+    { ts: number; candidates: NativeAudioCandidate[]; videoIds: string[] }
+  >();
+  private nativePrefetchSeq = 0;
   private queuedNextNativePayload: {
     trackId: string;
     title: string;
     artist: string;
     url: string;
     userAgent: string;
+    candidates?: NativeAudioCandidate[];
+    videoIds?: string[];
   } | null = null;
 
   private onTimeUpdateCb?: (posSec: number, durSec: number) => void;
@@ -392,12 +400,18 @@ class SonoraAudioEngine {
   private applyNativeAutoAdvance(newGen: number, trackId: string): void {
     if (!trackId || newGen <= this.lastAutoTrackGenHandled) return;
     this.lastAutoTrackGenHandled = newGen;
+    const prevQueued =
+      this.queuedNextNativePayload && this.queuedNextNativePayload.trackId === trackId
+        ? this.queuedNextNativePayload
+        : null;
     this.usingNativeService = true;
     this.nativeGen = newGen;
     this.nativeErrorHandled = false;
     this.nativeEndedHandled = false;
-    this.nativeCandidates = [];
+    this.nativeCandidates = prevQueued?.candidates ? [...prevQueued.candidates] : [];
     this.nativeCandidateIndex = 0;
+    this.nativeFallbackVideoIds = prevQueued?.videoIds ? [...prevQueued.videoIds] : [];
+    this.nativeFallbackUrl = prevQueued?.url || '';
     this.queuedNextNativePayload = null;
     this.isPlaying = true;
     this.positionSec = 0;
@@ -1776,61 +1790,93 @@ class SonoraAudioEngine {
       return;
     }
 
-    const expectedDur = track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined;
-    void this.resolveFullTrackIds(track).then(async (ids) => {
-      if (this.isAndroidNative()) {
-        const cands = await fetchFullTrackDirectAudioCandidates(
-          ids,
-          track.title,
-          track.artist,
-          expectedDur,
-        );
-        const best = cands[0];
-        if (best?.url) {
-          const payload = {
-            trackId: track.id,
-            title: track.title || 'Sonora',
-            artist: track.artist || '',
-            url: best.url,
-            userAgent: best.userAgent,
-          };
-          this.queuedNextNativePayload = payload;
-          this.pushNextTrackToNative(payload);
-          return;
-        }
-        const nativeFallbackUrl =
-          track.previewUrl || (await fetchFallbackAudioUrl(track.title, track.artist));
-        if (nativeFallbackUrl) {
-          const payload = {
-            trackId: track.id,
-            title: track.title || 'Sonora',
-            artist: track.artist || '',
-            url: nativeFallbackUrl,
-            userAgent: '',
-          };
-          this.queuedNextNativePayload = payload;
-          this.pushNextTrackToNative(payload);
-          return;
-        }
-        const { dataUri } = this.getSynthLoopAssets(track);
+    const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+    const cacheKey = this.getFullTrackCacheKey(track);
+
+    if (this.isAndroidNative()) {
+      const prefetchSeq = ++this.nativePrefetchSeq;
+      const existingCached = this.prefetchedNativeCandidates.get(cacheKey);
+      if (existingCached && Date.now() - existingCached.ts < 10 * 60 * 1000 && existingCached.candidates.length > 0) {
+        const best = existingCached.candidates[0];
         const payload = {
           trackId: track.id,
           title: track.title || 'Sonora',
           artist: track.artist || '',
-          url: dataUri,
-          userAgent: '',
+          url: best.url,
+          userAgent: best.userAgent,
+          candidates: existingCached.candidates,
+          videoIds: existingCached.videoIds,
         };
         this.queuedNextNativePayload = payload;
         this.pushNextTrackToNative(payload);
         return;
       }
 
+      // Run SoundCloud/Audius immediately in parallel with YouTube search so next track is ALWAYS full-length and fast
+      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur);
+      const ytIdsPromise = this.resolveFullTrackIds(track);
+      let queuedFull = false;
+
+      const queueFull = (candidates: NativeAudioCandidate[], videoIds: string[]) => {
+        if (candidates.length === 0) return;
+        this.prefetchedNativeCandidates.set(cacheKey, { ts: Date.now(), candidates, videoIds });
+        if (this.nativePrefetchSeq !== prefetchSeq) return;
+        const firstId = candidates[0].videoId || '';
+        if (queuedFull && (firstId.startsWith('sc_') || firstId.startsWith('aud_'))) {
+          return;
+        }
+        queuedFull = true;
+        const best = candidates[0];
+        const payload = {
+          trackId: track.id,
+          title: track.title || 'Sonora',
+          artist: track.artist || '',
+          url: best.url,
+          userAgent: best.userAgent,
+          candidates,
+          videoIds,
+        };
+        this.queuedNextNativePayload = payload;
+        this.pushNextTrackToNative(payload);
+      };
+
+      void altPromise
+        .then((altCands) => {
+          if (altCands.length > 0) {
+            queueFull(altCands, this.fullTrackCache.get(cacheKey) ?? []);
+          }
+        })
+        .catch(() => {});
+
+      void ytIdsPromise
+        .then(async (ids) => {
+          if (ids.length === 0) return;
+          const allCands = await fetchFullTrackDirectAudioCandidates(
+            ids,
+            track.title,
+            track.artist,
+            expectedDur,
+          );
+          if (allCands.length > 0) {
+            queueFull(allCands, ids);
+          }
+        })
+        .catch(() => {});
+
+      // Never queue a 30s previewUrl as queuedNextNativePayload; if no full track is ready yet,
+      // onEnded will run playTrack() and resolve a full track on demand.
+      this.queuedNextNativePayload = null;
+      this.clearNextTrackOnNative();
+      return;
+    }
+
+    void this.resolveFullTrackIds(track).then(async (ids) => {
       if (hasBackendServer()) {
         await this.resolveServerStreamCached(track, ids);
-      } else if (!this.isAndroidNative() && !track.previewUrl) {
+      } else if (!track.previewUrl) {
         const directUrl = await fetchFallbackAudioUrl(track.title, track.artist);
         if (directUrl) {
-          this.prefetchedStreamMap.set(this.getFullTrackCacheKey(track), {
+          this.prefetchedStreamMap.set(cacheKey, {
             hasFull: false,
             hasFallback: true,
             streamMode: 'fallback',
@@ -1840,7 +1886,7 @@ class SonoraAudioEngine {
         }
       }
     });
-    if (!this.isAndroidNative() && !isNativeApp()) {
+    if (!isNativeApp()) {
       void this.ensureYouTubePlayer();
     }
   }
@@ -2046,10 +2092,35 @@ class SonoraAudioEngine {
       if (isAndroidNative) {
         // Keep foreground wakelocks active while resolving stream URL
         this.syncAndroidNativeMedia(true, track);
+        const cacheKey = this.getFullTrackCacheKey(track);
+
+        // Instant playback (0ms network wait) if this track was already prefetched!
+        const prefetchedNative = this.prefetchedNativeCandidates.get(cacheKey);
+        if (
+          prefetchedNative &&
+          Date.now() - prefetchedNative.ts < 10 * 60 * 1000 &&
+          prefetchedNative.candidates.length > 0
+        ) {
+          const firstCached = prefetchedNative.candidates[0];
+          if (
+            await this.playNativeAudioStream(
+              firstCached.url,
+              track,
+              startSec,
+              gen,
+              firstCached.userAgent || NATIVE_VR_USER_AGENT,
+              prefetchedNative.videoIds,
+              prefetchedNative.candidates,
+            )
+          ) {
+            return;
+          }
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+        }
+
         const videoIdsPromise = this.resolveFullTrackIds(track);
-        // Start SoundCloud & Audius immediately in parallel without waiting for YouTube search
-        const directAltPromise = fetchFullTrackDirectAudioCandidates(
-          [],
+        // Start SoundCloud & Audius immediately once (in-flight deduped in nativeCatalog.ts)
+        const directAltPromise = fetchAltTrackDirectAudioCandidates(
           track.title,
           track.artist,
           expectedDur,
@@ -2075,23 +2146,19 @@ class SonoraAudioEngine {
           return out;
         };
 
-        let winner: 'yt' | 'alt' | 'timeout' = 'timeout';
         let earlyYt: NativeAudioCandidate[] = [];
         let earlyAlt: NativeAudioCandidate[] = [];
 
-        const raceOutcome = await new Promise<'yt' | 'alt' | 'timeout'>((resolve) => {
+        // Start playback IMMEDIATELY as soon as ANY full-length candidate arrives (0ms grace for SC/Audius/YT)
+        const winner = await new Promise<'yt' | 'alt' | 'timeout'>((resolve) => {
           let settled = false;
-          let altGrace: number | null = null;
-          let hlsGrace: number | null = null;
           const done = (kind: 'yt' | 'alt' | 'timeout') => {
             if (settled) return;
             settled = true;
-            if (altGrace !== null) window.clearTimeout(altGrace);
-            if (hlsGrace !== null) window.clearTimeout(hlsGrace);
             window.clearTimeout(hardTimeout);
             resolve(kind);
           };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 2400);
+          const hardTimeout = window.setTimeout(() => done('timeout'), 3600);
           void ytCandidatesPromise
             .then((cands) => {
               earlyYt = cands;
@@ -2101,17 +2168,10 @@ class SonoraAudioEngine {
           void directAltPromise
             .then((cands) => {
               earlyAlt = cands;
-              const hasDirectProgressive = cands.some((c) => !c.videoId.startsWith('sc_hls_'));
-              if (hasDirectProgressive && !altGrace) {
-                // Start SoundCloud/Audius MP3 almost immediately instead of waiting on YouTube
-                altGrace = window.setTimeout(() => done('alt'), 100);
-              } else if (cands.length > 0 && !hlsGrace) {
-                hlsGrace = window.setTimeout(() => done('alt'), 650);
-              }
+              if (cands.length > 0) done('alt');
             })
             .catch(() => {});
         });
-        winner = raceOutcome;
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
         let candidates: NativeAudioCandidate[] = [];
@@ -2122,21 +2182,27 @@ class SonoraAudioEngine {
           const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
           candidates = mergeUnique([earlyYt, altProg, altHls]);
         } else {
-          // Never stall on a trailing Promise.all — take whatever already arrived or wait at most 800ms
           candidates = mergeUnique([earlyYt, earlyAlt]);
           if (candidates.length === 0) {
-            const extra = await Promise.race([
+            // Wait up to 2.2s more for full-track candidates before EVER considering a 30s preview
+            candidates = await Promise.race([
               Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
               new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 800),
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 2200),
               ),
             ]);
-            candidates = extra;
           }
         }
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
         const videoIds = resolvedVideoIds;
+        if (candidates.length > 0) {
+          this.prefetchedNativeCandidates.set(cacheKey, {
+            ts: Date.now(),
+            candidates,
+            videoIds,
+          });
+        }
         const first = candidates[0];
         if (first?.url) {
           if (
@@ -2194,33 +2260,34 @@ class SonoraAudioEngine {
         await this.playNativeAudioStream(dataUri, track, startSec, gen, '', videoIds, undefined, true);
         return;
       } else {
-        // On web with a backend server, start server full-stream lookup IMMEDIATELY in parallel
-        // so direct full-length HTTP audio starts in ~0.5-1.2s without waiting for YouTube iframe Error 150!
-        if (!isNativeApp() && hasBackendServer()) {
-          const serverDirectPromise = this.resolveServerStreamCached(track, []);
-          const fastServerStatus = await Promise.race([
-            serverDirectPromise,
-            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
-          ]);
-          if (this.playGeneration !== gen || !this.isPlaying) return;
-          if (fastServerStatus?.hasFull && fastServerStatus.isDirect) {
-            const fullUrl = buildTrackStreamUrl({
-              videoIds: fastServerStatus.videoIds,
-              title: track.title,
-              artist: track.artist,
-              durationSec: expectedDur,
-              mode: 'full',
-            });
-            const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, fastServerStatus.videoIds);
-            if (fullOk) return;
-            if (this.playGeneration !== gen || !this.isPlaying) return;
-            if (!isMobileAudioFirst) this.holdHtmlAudioSession();
-          }
-        }
-
+        // Launch YouTube ID search, YouTube player init, and server full-stream lookup IN PARALLEL
+        // (never stall 1.5s waiting serially before starting YouTube search!)
         const videoIdsPromise = this.resolveFullTrackIds(track);
         const playerPromise =
           document.hidden || isNativeApp() ? Promise.resolve(null) : this.ensureYouTubePlayer();
+        const serverDirectPromise =
+          !isNativeApp() && hasBackendServer() ? this.resolveServerStreamCached(track, []) : Promise.resolve(null);
+
+        const fastWinner = await Promise.race([
+          serverDirectPromise.then((st) => (st?.hasFull && st.isDirect ? { kind: 'server' as const, st } : null)),
+          videoIdsPromise.then((ids) => (ids.length > 0 ? { kind: 'yt' as const, ids } : null)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+        ]);
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+        if (fastWinner?.kind === 'server' && fastWinner.st) {
+          const fullUrl = buildTrackStreamUrl({
+            videoIds: fastWinner.st.videoIds,
+            title: track.title,
+            artist: track.artist,
+            durationSec: expectedDur,
+            mode: 'full',
+          });
+          const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, fastWinner.st.videoIds);
+          if (fullOk) return;
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (!isMobileAudioFirst) this.holdHtmlAudioSession();
+        }
+
         const [videoIds, prewarmedPlayer] = await Promise.all([videoIdsPromise, playerPromise]);
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
