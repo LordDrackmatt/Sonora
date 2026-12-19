@@ -149,6 +149,16 @@ interface FollowedArtistMeta {
   knownTracks?: string[];
 }
 
+interface RecentHomeContext {
+  kind: 'playlist' | 'artist';
+  id: string;
+  name: string;
+  coverUrl: string;
+  artistId?: string;
+  isRemote?: boolean;
+  playedAtMs: number;
+}
+
 interface LocalSnapshot {
   customTracks: Track[];
   playlists: Playlist[];
@@ -157,6 +167,7 @@ interface LocalSnapshot {
   followedArtists: string[];
   followedArtistMeta?: Record<string, FollowedArtistMeta>;
   history: HistoryItem[];
+  recentContexts?: RecentHomeContext[];
 }
 
 function loadLocalSnapshot(): LocalSnapshot | null {
@@ -182,6 +193,14 @@ function loadLocalSnapshot(): LocalSnapshot | null {
       ),
       followedArtistMeta: parsed.followedArtistMeta ?? {},
       history: (parsed.history ?? []).filter((h) => h && !isLegacyDemoTrackId(h.trackId)),
+      recentContexts: (parsed.recentContexts ?? []).filter(
+        (c) =>
+          c &&
+          (c.kind === 'playlist' || c.kind === 'artist') &&
+          Boolean(c.id && c.name) &&
+          !(c.kind === 'playlist' && LEGACY_DEMO_PLAYLIST_IDS.has(c.id)) &&
+          !(c.kind === 'artist' && LEGACY_DEMO_ARTISTS.has(c.name)),
+      ),
     };
   } catch {
     return null;
@@ -214,6 +233,9 @@ export default function App() {
   );
   const [history, setHistory] = useState<HistoryItem[]>(
     () => initialSnapshot?.history ?? [],
+  );
+  const [recentContexts, setRecentContexts] = useState<RecentHomeContext[]>(
+    () => initialSnapshot?.recentContexts ?? [],
   );
 
   // Navigation stack
@@ -332,6 +354,16 @@ export default function App() {
       { loading?: boolean; synced?: boolean; lines: LyricLine[]; plainLines: string[] }
     >
   >({});
+  const [lyricsOffsetByTrackId, setLyricsOffsetByTrackId] = useState<Record<string, number>>(() => {
+    try {
+      const raw = window.localStorage.getItem('sonora_lyrics_offsets_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, number>;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [dynamicAlbums, setDynamicAlbums] = useState<
     Record<
       string,
@@ -514,12 +546,24 @@ export default function App() {
           followedArtists: followedArtistsList,
           followedArtistMeta,
           history: history.slice(0, 40),
+          recentContexts: recentContexts.slice(0, 12),
         } satisfies LocalSnapshot),
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [tracksById, playlists, favoriteIds, favoriteRadios, followedArtistsList, followedArtistMeta, history]);
+  }, [tracksById, playlists, favoriteIds, favoriteRadios, followedArtistsList, followedArtistMeta, history, recentContexts]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'sonora_lyrics_offsets_v1',
+        JSON.stringify(lyricsOffsetByTrackId),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [lyricsOffsetByTrackId]);
 
   // Sleep timer countdown
   useEffect(() => {
@@ -774,23 +818,45 @@ export default function App() {
       });
   }, [currentTrack?.artist, currentTrack?.source]);
 
+  const fetchedLyricsDurationRef = useRef<Map<string, number>>(new Map());
+
   useEffect(() => {
     if (!currentTrack || currentTrack.source === 'radio' || currentTrack.source === 'podcast') {
       return;
     }
     const trackId = currentTrack.id;
     if (currentTrack.lyrics && currentTrack.lyrics.length > 0) return;
-    if (fetchedLyricsIdsRef.current.has(trackId)) return;
+    const effectiveDurSec =
+      !currentTrack.isLive && durationSec > 35
+        ? Math.round(durationSec)
+        : currentTrack.durationMs > 35000
+          ? Math.round(currentTrack.durationMs / 1000)
+          : 0;
+    const prevDur = fetchedLyricsDurationRef.current.get(trackId);
+    const alreadyFetched = fetchedLyricsIdsRef.current.has(trackId);
+    const durShiftedSignificantly =
+      alreadyFetched &&
+      effectiveDurSec > 35 &&
+      typeof prevDur === 'number' &&
+      prevDur > 35 &&
+      Math.abs(effectiveDurSec - prevDur) >= 4;
+    if (alreadyFetched && !durShiftedSignificantly) return;
 
     fetchedLyricsIdsRef.current.add(trackId);
-    setLyricsByTrackId((prev) => ({
-      ...prev,
-      [trackId]: { loading: true, synced: false, lines: [], plainLines: [] },
-    }));
+    fetchedLyricsDurationRef.current.set(trackId, effectiveDurSec);
+    if (!alreadyFetched) {
+      setLyricsByTrackId((prev) => ({
+        ...prev,
+        [trackId]: { loading: true, synced: false, lines: [], plainLines: [] },
+      }));
+    }
 
-    const durSec =
-      currentTrack.durationMs > 0 ? Math.round(currentTrack.durationMs / 1000) : undefined;
-    fetchLyrics(currentTrack.title, currentTrack.artist, currentTrack.album, durSec)
+    fetchLyrics(
+      currentTrack.title,
+      currentTrack.artist,
+      currentTrack.album,
+      effectiveDurSec > 35 ? effectiveDurSec : undefined,
+    )
       .then((data) => {
         setLyricsByTrackId((prev) => ({
           ...prev,
@@ -803,12 +869,29 @@ export default function App() {
         }));
       })
       .catch(() => {
-        setLyricsByTrackId((prev) => ({
-          ...prev,
-          [trackId]: { loading: false, synced: false, lines: [], plainLines: [] },
-        }));
+        if (!alreadyFetched) {
+          setLyricsByTrackId((prev) => ({
+            ...prev,
+            [trackId]: { loading: false, synced: false, lines: [], plainLines: [] },
+          }));
+        }
       });
-  }, [currentTrack?.id]);
+  }, [currentTrack?.id, durationSec]);
+
+  const handleAdjustLyricsOffset = useCallback(
+    (deltaSec: number) => {
+      if (!currentTrack) return;
+      const trackId = currentTrack.id;
+      setLyricsOffsetByTrackId((prev) => {
+        const nextVal = Math.max(
+          -15,
+          Math.min(15, Math.round(((prev[trackId] ?? 0) + deltaSec) * 10) / 10),
+        );
+        return { ...prev, [trackId]: nextVal };
+      });
+    },
+    [currentTrack],
+  );
 
   const favoriteTracks = useMemo(
     () => favoriteIds.map((id) => tracksById[id]).filter((t): t is Track => Boolean(t)),
@@ -833,6 +916,17 @@ export default function App() {
   };
 
   const shuffleNextIdRef = useRef<string | null>(null);
+
+  const recordRecentContext = useCallback((ctx: Omit<RecentHomeContext, 'playedAtMs'>) => {
+    if (!ctx.id || !ctx.name) return;
+    setRecentContexts((prev) => {
+      const next: RecentHomeContext[] = [
+        { ...ctx, playedAtMs: Date.now() },
+        ...prev.filter((item) => !(item.kind === ctx.kind && item.id === ctx.id)),
+      ];
+      return next.slice(0, 12);
+    });
+  }, []);
 
   const playTrackNow = useCallback((track: Track, contextList?: Track[]) => {
     shuffleNextIdRef.current = null;
@@ -2187,6 +2281,13 @@ export default function App() {
           .map((id) => tracksById[id])
           .filter((t): t is Track => Boolean(t));
         if (plTracks[0]) {
+          recordRecentContext({
+            kind: 'playlist',
+            id: existing.id,
+            name: existing.name,
+            coverUrl: existing.coverUrl || plTracks[0].coverUrl || '',
+            isRemote: existing.id.startsWith('dz_pl_') || Boolean(remotePlaylistsById[existing.id]),
+          });
           playTrackNow(plTracks[0], plTracks);
           return;
         }
@@ -2220,6 +2321,13 @@ export default function App() {
         };
         setRemotePlaylistsById((prev) => ({ ...prev, [newPl.id]: newPl }));
         if (autoPlay && pl.tracks[0]) {
+          recordRecentContext({
+            kind: 'playlist',
+            id: newPl.id,
+            name: newPl.name,
+            coverUrl: newPl.coverUrl || pl.tracks[0].coverUrl || '',
+            isRemote: true,
+          });
           playTrackNow(pl.tracks[0], pl.tracks);
         } else {
           navigateTo({ type: 'playlist', playlistId: newPl.id });
@@ -2239,7 +2347,34 @@ export default function App() {
     }
   };
 
-  const homeVisiblePlaylists = playlists;
+  const recentHomeItems = useMemo(() => {
+    const out: RecentHomeContext[] = [];
+    const seen = new Set<string>();
+    for (const item of recentContexts) {
+      const key = `${item.kind}:${item.id.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+      if (out.length >= 6) return out;
+    }
+    for (const h of history) {
+      const primaryArtist = (h.artist || '').split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+      if (!primaryArtist || primaryArtist === 'Radio' || primaryArtist === 'Podcast') continue;
+      const key = `artist:${primaryArtist.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        kind: 'artist',
+        id: primaryArtist,
+        name: primaryArtist,
+        coverUrl: h.coverUrl || followedArtistMeta[primaryArtist]?.coverUrl || '',
+        artistId: followedArtistMeta[primaryArtist]?.artistId,
+        playedAtMs: h.playedAtMs,
+      });
+      if (out.length >= 6) return out;
+    }
+    return out;
+  }, [recentContexts, history, followedArtistMeta]);
 
   const savedPlaylistIdsSet = useMemo(() => new Set(playlists.map((p) => p.id)), [playlists]);
   const savedPlaylistNamesSet = useMemo(
@@ -3046,62 +3181,112 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Spotify Quick-Play 2x3 Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                <div
-                  onClick={() => navigateTo({ type: 'favorites' })}
-                  className="group flex items-center justify-between gap-2.5 bg-white/[0.08] hover:bg-white/[0.15] rounded overflow-hidden cursor-pointer transition-colors pr-2.5"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-11 h-11 bg-gradient-to-br from-[#450af5] via-[#6b4df9] to-[#c4efd9] flex items-center justify-center shrink-0">
-                      <Heart className="w-4 h-4 text-white fill-white" />
-                    </div>
-                    <p className="text-xs font-bold text-white truncate">
-                      Canciones que te gustan
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (favoriteTracks[0]) playTrackNow(favoriteTracks[0], favoriteTracks);
-                    }}
-                    aria-label="Reproducir Canciones que te gustan"
-                    className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0 shadow-xl"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-black ml-0.5" />
-                  </button>
-                </div>
-
-                {homeVisiblePlaylists.slice(0, 5).map((pl) => {
-                  const plTracks = pl.trackIds
-                    .map((id) => tracksById[id])
-                    .filter((t): t is Track => Boolean(t));
-                  return (
-                    <div
-                      key={pl.id}
-                      onClick={() => navigateTo({ type: 'playlist', playlistId: pl.id })}
-                      className="group flex items-center justify-between gap-2.5 bg-white/[0.08] hover:bg-white/[0.15] rounded overflow-hidden cursor-pointer transition-colors pr-2.5"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <CoverImage src={pl.coverUrl} alt={pl.name} sizeClass="w-11 h-11" />
-                        <p className="text-xs font-bold text-white truncate">{pl.name}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (plTracks[0]) playTrackNow(plTracks[0], plTracks);
+              {/* Recent Playlists & Artists Quick-Play Grid */}
+              {recentHomeItems.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {recentHomeItems.map((item) => {
+                    const isPlaylist = item.kind === 'playlist';
+                    const localPl = isPlaylist ? playlists.find((p) => p.id === item.id) : undefined;
+                    const cachedPl = isPlaylist ? localPl ?? remotePlaylistsById[item.id] : undefined;
+                    const cover = cachedPl?.coverUrl || item.coverUrl;
+                    return (
+                      <div
+                        key={`${item.kind}-${item.id}`}
+                        onClick={() => {
+                          if (isPlaylist) {
+                            if (cachedPl) navigateTo({ type: 'playlist', playlistId: cachedPl.id });
+                            else void openRemotePlaylist(item.id, false);
+                          } else {
+                            void openArtist(item.name, item.artistId);
+                          }
                         }}
-                        aria-label={`Reproducir ${pl.name}`}
-                        className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0 shadow-xl"
+                        className="group flex items-center justify-between gap-2.5 bg-white/[0.08] hover:bg-white/[0.15] rounded overflow-hidden cursor-pointer transition-colors pr-2.5"
                       >
-                        <Play className="w-3.5 h-3.5 fill-black ml-0.5" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <CoverImage
+                            src={cover}
+                            alt={item.name}
+                            sizeClass={`w-11 h-11 shrink-0 ${isPlaylist ? '' : 'rounded-full'}`}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">{item.name}</p>
+                            <p className="text-[10px] text-zinc-400 truncate">
+                              {isPlaylist ? 'Lista' : 'Artista'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isPlaylist) {
+                              if (cachedPl) {
+                                const plTracks = cachedPl.trackIds
+                                  .map((id) => tracksById[id])
+                                  .filter((t): t is Track => Boolean(t));
+                                if (plTracks[0]) {
+                                  recordRecentContext({
+                                    kind: 'playlist',
+                                    id: cachedPl.id,
+                                    name: cachedPl.name,
+                                    coverUrl: cachedPl.coverUrl || plTracks[0].coverUrl || '',
+                                    isRemote: item.isRemote,
+                                  });
+                                  playTrackNow(plTracks[0], plTracks);
+                                  return;
+                                }
+                              }
+                              void openRemotePlaylist(item.id, true);
+                            } else {
+                              void (async () => {
+                                const artistKey = item.artistId || item.name;
+                                const dyn = dynamicArtists[artistKey] ?? dynamicArtists[item.name];
+                                if (dyn?.tracks?.length) {
+                                  recordRecentContext({
+                                    kind: 'artist',
+                                    id: item.name,
+                                    name: dyn.name || item.name,
+                                    coverUrl: dyn.coverUrl || item.coverUrl || '',
+                                    artistId: dyn.id || item.artistId,
+                                  });
+                                  playTrackNow(dyn.tracks[0], dyn.tracks);
+                                  return;
+                                }
+                                try {
+                                  const data = await fetchArtistCatalog(item.name, item.artistId);
+                                  if (data.tracks?.length) {
+                                    setTracksById((prev) => {
+                                      const next = { ...prev };
+                                      for (const t of data.tracks) next[t.id] = t;
+                                      return next;
+                                    });
+                                    recordRecentContext({
+                                      kind: 'artist',
+                                      id: item.name,
+                                      name: data.artist?.name || item.name,
+                                      coverUrl: data.artist?.coverUrl || item.coverUrl || '',
+                                      artistId: data.artist?.id || item.artistId,
+                                    });
+                                    playTrackNow(data.tracks[0], data.tracks);
+                                  } else {
+                                    void openArtist(item.name, item.artistId);
+                                  }
+                                } catch {
+                                  void openArtist(item.name, item.artistId);
+                                }
+                              })();
+                            }
+                          }}
+                          aria-label={`Reproducir ${item.name}`}
+                          className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0 shadow-xl"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-black ml-0.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {/* Shelf 1: Listas recomendadas por estilos musicales (menú desplegable) */}
               <section className="space-y-4">
@@ -3225,9 +3410,12 @@ export default function App() {
                 </div>
 
                 {(loadingMadeForYou || loadingRecommendedStyles) && madeForYouRecommended.length === 0 ? (
-                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2.5">
+                  <div className="flex gap-2.5 overflow-x-auto pb-2">
                     {Array.from({ length: 6 }).map((_, idx) => (
-                      <div key={idx} className="bg-[#181818] rounded-md p-2 space-y-2 animate-pulse">
+                      <div
+                        key={idx}
+                        className="w-28 sm:w-32 shrink-0 bg-[#181818] rounded-md p-2 space-y-2 animate-pulse"
+                      >
                         <div className="aspect-square w-full rounded bg-white/10" />
                         <div className="h-3 bg-white/10 rounded w-4/5" />
                         <div className="h-2.5 bg-white/10 rounded w-3/5" />
@@ -3235,12 +3423,12 @@ export default function App() {
                     ))}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2.5">
+                  <div className="flex gap-2.5 overflow-x-auto pb-2">
                     {madeForYouRecommended.map((pl) => (
                       <div
                         key={`mfy-${pl.id}`}
                         onClick={() => void openRemotePlaylist(pl.id, false)}
-                        className="group bg-[#181818] hover:bg-[#282828] rounded-md p-2 cursor-pointer transition-colors flex flex-col gap-2"
+                        className="group w-28 sm:w-32 shrink-0 bg-[#181818] hover:bg-[#282828] rounded-md p-2 cursor-pointer transition-colors flex flex-col gap-2"
                       >
                         <div className="relative aspect-square w-full rounded overflow-hidden shadow-md">
                           <CoverImage src={pl.coverUrl} alt={pl.name} sizeClass="w-full h-full" />
@@ -3803,6 +3991,13 @@ export default function App() {
                         if (isPlayingThis) {
                           handleTogglePlay();
                         } else if (activePlaylistTracks[0]) {
+                          recordRecentContext({
+                            kind: 'playlist',
+                            id: activePlaylist.id,
+                            name: activePlaylist.name,
+                            coverUrl: activePlaylist.coverUrl || activePlaylistTracks[0].coverUrl || '',
+                            isRemote: isRemoteDiscoverable,
+                          });
                           playTrackNow(activePlaylistTracks[0], activePlaylistTracks);
                         }
                       }}
@@ -3869,7 +4064,16 @@ export default function App() {
                   favoriteIds={favoriteSet}
                   playlists={playlists}
                   inlineEntityLinks={false}
-                  onPlayTrack={playTrackNow}
+                  onPlayTrack={(track, list) => {
+                    recordRecentContext({
+                      kind: 'playlist',
+                      id: activePlaylist.id,
+                      name: activePlaylist.name,
+                      coverUrl: activePlaylist.coverUrl || track.coverUrl || '',
+                      isRemote: isRemoteDiscoverable,
+                    });
+                    playTrackNow(track, list);
+                  }}
                   onTogglePlay={handleTogglePlay}
                   onToggleFavorite={handleToggleFavorite}
                   onAddToQueue={handleAddToQueue}
@@ -3948,7 +4152,16 @@ export default function App() {
                       type="button"
                       disabled={artistTracks.length === 0}
                       onClick={() => {
-                        if (artistTracks[0]) playTrackNow(artistTracks[0], artistTracks);
+                        if (artistTracks[0]) {
+                          recordRecentContext({
+                            kind: 'artist',
+                            id: artistName,
+                            name: dyn?.name || artistName,
+                            coverUrl: cover || artistTracks[0].coverUrl || '',
+                            artistId: currentView.artistId || dyn?.id,
+                          });
+                          playTrackNow(artistTracks[0], artistTracks);
+                        }
                       }}
                       className="w-14 h-14 rounded-full bg-[#1ed760] hover:scale-105 text-black flex items-center justify-center transition-transform shadow-xl"
                     >
@@ -3982,7 +4195,16 @@ export default function App() {
                           isPlaying={isPlaying}
                           favoriteIds={favoriteSet}
                           playlists={playlists}
-                          onPlayTrack={playTrackNow}
+                          onPlayTrack={(track, list) => {
+                            recordRecentContext({
+                              kind: 'artist',
+                              id: artistName,
+                              name: dyn?.name || artistName,
+                              coverUrl: cover || track.coverUrl || '',
+                              artistId: currentView.artistId || dyn?.id,
+                            });
+                            playTrackNow(track, list);
+                          }}
                           onTogglePlay={handleTogglePlay}
                           onToggleFavorite={handleToggleFavorite}
                           onAddToQueue={handleAddToQueue}
@@ -4947,6 +5169,8 @@ export default function App() {
                 : undefined
             }
             lyricsData={currentTrack ? lyricsByTrackId[currentTrack.id] : undefined}
+            lyricsOffsetSec={currentTrack ? lyricsOffsetByTrackId[currentTrack.id] ?? 0 : 0}
+            onAdjustLyricsOffset={handleAdjustLyricsOffset}
             isPlaying={isPlaying}
             positionSec={positionSec}
             queue={queue}
@@ -5054,6 +5278,8 @@ export default function App() {
         <FullscreenPlayer
           track={currentTrack}
           lyricsData={lyricsByTrackId[currentTrack.id]}
+          lyricsOffsetSec={lyricsOffsetByTrackId[currentTrack.id] ?? 0}
+          onAdjustLyricsOffset={handleAdjustLyricsOffset}
           isPlaying={isPlaying}
           positionSec={positionSec}
           durationSec={durationSec}
