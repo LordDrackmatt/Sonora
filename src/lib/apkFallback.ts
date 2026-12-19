@@ -178,7 +178,12 @@ export async function resolveTrackStreamOnServer(
   artist: string,
   durationSec?: number,
   fallbackUrl?: string,
-): Promise<{ hasFull: boolean; hasFallback: boolean; streamMode: 'full' | 'fallback' | 'none' }> {
+): Promise<{
+  hasFull: boolean;
+  hasFallback: boolean;
+  streamMode: 'full' | 'fallback' | 'none';
+  isDirect?: boolean;
+}> {
   if (!hasBackendServer()) return { hasFull: false, hasFallback: false, streamMode: 'none' };
   try {
     const params = new URLSearchParams({ title, artist });
@@ -190,13 +195,14 @@ export async function resolveTrackStreamOnServer(
       params.set('fallbackUrl', fallbackUrl);
     }
     const resp = await fetch(apiUrl(`/api/catalog/resolve-stream?${params.toString()}`), {
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(6500),
     });
     if (!resp.ok) return { hasFull: false, hasFallback: false, streamMode: 'none' };
     const data = (await resp.json()) as {
       hasFull?: boolean;
       hasFallback?: boolean;
       streamMode?: 'full' | 'fallback' | 'none';
+      isDirect?: boolean;
     };
     const hasFull = Boolean(data.hasFull);
     const hasFallback = Boolean(data.hasFallback);
@@ -204,6 +210,7 @@ export async function resolveTrackStreamOnServer(
       hasFull,
       hasFallback,
       streamMode: data.streamMode ?? (hasFull ? 'full' : hasFallback ? 'fallback' : 'none'),
+      isDirect: Boolean(data.isDirect),
     };
   } catch {
     return { hasFull: false, hasFallback: false, streamMode: 'none' };

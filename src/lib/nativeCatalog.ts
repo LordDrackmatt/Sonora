@@ -1695,7 +1695,7 @@ export async function resolveFullTrackNative(
     const ytmJson = (await postYtmJson(
       'search',
       { query: searchQuery, params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV' },
-      3500,
+      2000,
     )) as {
       contents?: {
         tabbedSearchResultsRenderer?: {
@@ -1756,12 +1756,13 @@ export async function resolveFullTrackNative(
 
     const matchingYtmCount = Array.from(candidatesById.values()).filter((c) => c.score >= 45).length;
 
-    if (candidatesById.size === 0 || bestYtmScore < 55 || matchingYtmCount < 2) {
+    const skipHtmlScrape = isNative() && bestYtmScore >= 55 && candidatesById.size >= 1;
+    if (!skipHtmlScrape && (candidatesById.size === 0 || bestYtmScore < 55 || matchingYtmCount < 2)) {
       const ytRes = await httpRequestText(
         `https://www.youtube.com/results?search_query=${encodeURIComponent(`${searchQuery} audio`)}`,
         {
           headers: { 'User-Agent': UA_HEADER, 'Accept-Language': 'es-ES,es;q=0.9' },
-          timeoutMs: 3500,
+          timeoutMs: 2200,
         },
       );
       const dataMatch = ytRes.ok ? ytRes.text.match(/var ytInitialData = (\{.+?\});<\/script>/) : null;
@@ -1812,11 +1813,17 @@ export async function resolveFullTrackNative(
       .sort((a, b) => b.score - a.score)
       .slice(0, 4);
 
-    const playableFlags = await Promise.all(sorted.map((c) => isYouTubeEmbedPlayable(c.videoId)));
-    const playable = sorted.filter((_, idx) => playableFlags[idx]);
-    const finalList = (playable.length > 0 ? playable : sorted.slice(0, 2))
-      .slice(0, 3)
-      .map((c) => c.videoId);
+    let finalList: string[];
+    if (isNative()) {
+      // Android ExoPlayer uses direct Innertube audio streams, never iframe embeds — skip slow embed HTML probes
+      finalList = sorted.slice(0, 3).map((c) => c.videoId);
+    } else {
+      const playableFlags = await Promise.all(sorted.map((c) => isYouTubeEmbedPlayable(c.videoId)));
+      const playable = sorted.filter((_, idx) => playableFlags[idx]);
+      finalList = (playable.length > 0 ? playable : sorted.slice(0, 2))
+        .slice(0, 3)
+        .map((c) => c.videoId);
+    }
 
     fullTrackCache.set(cacheKey, { ts: Date.now(), videoIds: finalList });
     return finalList;
@@ -2089,32 +2096,72 @@ function hasUnwantedNativeFullVariant(wantTitle: string, candidateRawTitle: stri
   return false;
 }
 
+const SC_CLIENT_ID_STORAGE_KEY = 'sonora_sc_client_id_v1';
+let inflightScClientIdPromise: Promise<string | null> | null = null;
+
 async function getSoundCloudClientIdNative(): Promise<string | null> {
   if (nativeScClientCache.id && Date.now() - nativeScClientCache.ts < 6 * 60 * 60 * 1000) {
     return nativeScClientCache.id;
   }
-  try {
-    const htmlRes = await httpRequestText('https://soundcloud.com', {
-      headers: { 'User-Agent': UA_HEADER },
-      timeoutMs: 2800,
-    });
-    if (!htmlRes.ok || !htmlRes.text) return null;
-    const scriptUrls = Array.from(
-      htmlRes.text.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
-    ).map((m) => m[0]);
-    for (const su of scriptUrls.slice(-4)) {
-      const jsRes = await httpRequestText(su, { timeoutMs: 2400 });
-      const match = jsRes.ok ? jsRes.text.match(/client_id:"([a-zA-Z0-9]{20,40})"/) : null;
-      if (match?.[1]) {
-        nativeScClientCache.ts = Date.now();
-        nativeScClientCache.id = match[1];
-        return match[1];
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(SC_CLIENT_ID_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { id?: string; ts?: number };
+        if (parsed.id && parsed.ts && Date.now() - parsed.ts < 6 * 60 * 60 * 1000) {
+          nativeScClientCache.id = parsed.id;
+          nativeScClientCache.ts = parsed.ts;
+          return parsed.id;
+        }
       }
+    } catch {
+      // Ignore storage errors
     }
-  } catch {
-    // Ignore SoundCloud bootstrap failures
   }
-  return null;
+  if (inflightScClientIdPromise) return inflightScClientIdPromise;
+
+  inflightScClientIdPromise = (async () => {
+    try {
+      const htmlRes = await httpRequestText('https://soundcloud.com', {
+        headers: { 'User-Agent': UA_HEADER },
+        timeoutMs: 2200,
+      });
+      if (!htmlRes.ok || !htmlRes.text) return null;
+      const scriptUrls = Array.from(
+        htmlRes.text.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
+      )
+        .map((m) => m[0])
+        .slice(-4);
+      const jsResults = await Promise.all(
+        scriptUrls.map((su) =>
+          httpRequestText(su, { timeoutMs: 2000 })
+            .then((r) => (r.ok ? r.text.match(/client_id:"([a-zA-Z0-9]{20,40})"/)?.[1] ?? null : null))
+            .catch(() => null),
+        ),
+      );
+      const foundId = jsResults.find((id): id is string => Boolean(id)) ?? null;
+      if (foundId) {
+        const now = Date.now();
+        nativeScClientCache.ts = now;
+        nativeScClientCache.id = foundId;
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(SC_CLIENT_ID_STORAGE_KEY, JSON.stringify({ id: foundId, ts: now }));
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        return foundId;
+      }
+    } catch {
+      // Ignore SoundCloud bootstrap failures
+    } finally {
+      inflightScClientIdPromise = null;
+    }
+    return null;
+  })();
+
+  return inflightScClientIdPromise;
 }
 
 export function prewarmNativeAudioResolvers(): void {
@@ -2480,7 +2527,7 @@ export async function resolveNativeDirectAudioCandidates(
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 2200,
+      timeoutMs: 1500,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
@@ -2534,16 +2581,16 @@ export async function resolveNativeDirectAudioCandidates(
   }
 
   if (ytCollected.length > 0) {
-    // Keep startup snappy: brief 120ms window for already-running SoundCloud/Audius backups
+    // Keep startup snappy: brief 60ms window for already-running SoundCloud/Audius backups
     pushUnique(ytCollected);
     const [scQuick, audQuick] = await Promise.all([
       Promise.race([
         scPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 120)),
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
       ]),
       Promise.race([
         audPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 120)),
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
       ]),
     ]);
     pushUnique(scQuick.filter((c) => !c.videoId.startsWith('sc_hls_')));
