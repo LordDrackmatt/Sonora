@@ -3414,8 +3414,19 @@ function cleanLyricsTrackTitle(title: string): string {
 }
 
 function parseLrcText(lrc: string): Array<{ timeSec: number; text: string }> {
+  let offsetMs = 0;
+  const rawLines = lrc.split(/\r?\n/);
+  for (const rawLine of rawLines) {
+    const offsetMatch = rawLine.match(/\[offset:\s*([+-]?\d+)\s*\]/i);
+    if (offsetMatch) {
+      offsetMs = Number(offsetMatch[1]) || 0;
+      break;
+    }
+  }
+  const offsetSec = offsetMs / 1000;
+
   const lines: Array<{ timeSec: number; text: string }> = [];
-  for (const rawLine of lrc.split(/\r?\n/)) {
+  for (const rawLine of rawLines) {
     const matches = Array.from(rawLine.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g));
     if (matches.length === 0) continue;
     const text = rawLine.replace(/\[[^\]]+\]/g, '').trim();
@@ -3424,7 +3435,7 @@ function parseLrcText(lrc: string): Array<{ timeSec: number; text: string }> {
       const mins = Number(m[1]);
       const secs = Number(m[2]);
       const msPart = m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0;
-      const timeSec = Math.round((mins * 60 + secs + msPart) * 100) / 100;
+      const timeSec = Math.max(0, Math.round((mins * 60 + secs + msPart + offsetSec) * 100) / 100);
       lines.push({ timeSec, text });
     }
   }
@@ -3445,7 +3456,8 @@ app.get('/api/catalog/lyrics', async (req, res) => {
 
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
   const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim() || artist;
-  const cacheKey = `${normalizeMatchKey(primaryArtist)}::${normalizeMatchKey(cleanTitle)}`;
+  const roundedDur = durationSec > 35 ? Math.round(durationSec) : 0;
+  const cacheKey = `${normalizeMatchKey(primaryArtist)}::${normalizeMatchKey(cleanTitle)}::${roundedDur > 0 ? Math.round(roundedDur / 3) : 0}`;
   const cached = lyricsCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 24 * 60 * 60 * 1000) {
     res.json(cached.data);
@@ -3456,9 +3468,52 @@ app.get('/api/catalog/lyrics', async (req, res) => {
     type LrcRecord = {
       trackName?: string;
       artistName?: string;
+      albumName?: string;
+      duration?: number;
       syncedLyrics?: string;
       plainLyrics?: string;
       instrumental?: boolean;
+    };
+
+    const scoreCandidate = (item: LrcRecord): number => {
+      const itT = normalizeMatchKey(cleanLyricsTrackTitle(item.trackName || ''));
+      const targetT = normalizeMatchKey(cleanTitle);
+      const itA = item.artistName || '';
+      const titleExact = itT === targetT;
+      const titleLoose =
+        !titleExact && (itT.includes(targetT) || targetT.includes(itT)) && itT.length > 0 && targetT.length > 0;
+      if (!titleExact && !titleLoose) return -1000;
+
+      const artistMatch =
+        artistNamesMatch(itA, primaryArtist) ||
+        normalizeArtistKey(itA).includes(normalizeArtistKey(primaryArtist)) ||
+        normalizeArtistKey(primaryArtist).includes(normalizeArtistKey(itA));
+      if (!artistMatch) return -1000;
+
+      let score = titleExact ? 100 : 50;
+      if (album && item.albumName && normalizeMatchKey(item.albumName) === normalizeMatchKey(album)) {
+        score += 35;
+      }
+      if (roundedDur > 0 && typeof item.duration === 'number' && item.duration > 35) {
+        const diff = Math.abs(item.duration - roundedDur);
+        if (diff <= 1.5) score += 120;
+        else if (diff <= 3.5) score += 85;
+        else if (diff <= 6) score += 40;
+        else if (diff <= 12) score -= 25;
+        else score -= 110;
+      }
+      if (item.syncedLyrics) score += 60;
+      else if (item.plainLyrics) score += 10;
+      else return -1000;
+
+      const rawTarget = title.toLowerCase();
+      const rawItem = (item.trackName || '').toLowerCase();
+      for (const tag of ['live', 'en vivo', 'directo', 'acoustic', 'acústic', 'remix', 'instrumental', 'karaoke', 'sped up', 'slowed']) {
+        if (rawItem.includes(tag) && !rawTarget.includes(tag)) {
+          score -= 80;
+        }
+      }
+      return score;
     };
 
     const tryGet = async (t: string, a: string, al?: string, dur?: number): Promise<LrcRecord | null> => {
@@ -3477,53 +3532,50 @@ app.get('/api/catalog/lyrics', async (req, res) => {
       }
     };
 
-    const trySearch = async (t: string, a: string): Promise<LrcRecord | null> => {
+    const trySearch = async (t: string, a: string): Promise<LrcRecord[]> => {
       try {
         const sResp = await fetch(
           `https://lrclib.net/api/search?q=${encodeURIComponent(`${t} ${a}`)}`,
           { headers: { 'User-Agent': MB_USER_AGENT }, signal: AbortSignal.timeout(2600) },
         );
-        if (!sResp.ok) return null;
+        if (!sResp.ok) return [];
         const list = (await sResp.json()) as LrcRecord[];
-        const targetT = normalizeMatchKey(t);
-        const matched = list.filter((item) => {
-          const itT = normalizeMatchKey(cleanLyricsTrackTitle(item.trackName || ''));
-          const itA = item.artistName || '';
-          return (
-            (itT === targetT || itT.includes(targetT) || targetT.includes(itT)) &&
-            (artistNamesMatch(itA, a) ||
-              normalizeArtistKey(itA).includes(normalizeArtistKey(a)))
-          );
-        });
-        const pool = matched.length > 0 ? matched : list;
-        return (
-          pool.find((x) => Boolean(x.syncedLyrics)) ??
-          pool.find((x) => Boolean(x.plainLyrics)) ??
-          null
-        );
+        return Array.isArray(list) ? list : [];
       } catch {
-        return null;
+        return [];
       }
     };
 
-    const [exactWithAlbum, searchHit] = await Promise.all([
-      tryGet(cleanTitle, primaryArtist, album || undefined, durationSec || undefined),
+    const [exactWithAlbum, exactNoAlbum, searchList] = await Promise.all([
+      tryGet(cleanTitle, primaryArtist, album || undefined, roundedDur || undefined),
+      album ? tryGet(cleanTitle, primaryArtist, undefined, roundedDur || undefined) : Promise.resolve(null),
       trySearch(cleanTitle, primaryArtist),
     ]);
 
-    let record: LrcRecord | null =
-      (exactWithAlbum && (exactWithAlbum.syncedLyrics || exactWithAlbum.plainLyrics)
-        ? exactWithAlbum
-        : null) ??
-      (searchHit && (searchHit.syncedLyrics || searchHit.plainLyrics) ? searchHit : null);
-
-    if (!record) {
-      record = await tryGet(cleanTitle, primaryArtist);
+    const candidates: LrcRecord[] = [];
+    if (exactWithAlbum && (exactWithAlbum.syncedLyrics || exactWithAlbum.plainLyrics)) {
+      candidates.push(exactWithAlbum);
+    }
+    if (exactNoAlbum && (exactNoAlbum.syncedLyrics || exactNoAlbum.plainLyrics)) {
+      candidates.push(exactNoAlbum);
+    }
+    for (const item of searchList) {
+      if (item && (item.syncedLyrics || item.plainLyrics)) candidates.push(item);
     }
 
-    const lines = record?.syncedLyrics ? parseLrcText(record.syncedLyrics) : [];
-    let plainLines = record?.plainLyrics
-      ? record.plainLyrics
+    let bestRecord: LrcRecord | null = null;
+    let bestScore = 0;
+    for (const c of candidates) {
+      const sc = scoreCandidate(c);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestRecord = c;
+      }
+    }
+
+    const lines = bestRecord?.syncedLyrics ? parseLrcText(bestRecord.syncedLyrics) : [];
+    let plainLines = bestRecord?.plainLyrics
+      ? bestRecord.plainLyrics
           .split(/\r?\n/)
           .map((l) => l.trim())
           .filter(Boolean)
@@ -3644,9 +3696,13 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const primaryArtist =
     rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
   const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle;
+  const normWantRaw = normalizeClassificationText(rawTitle);
+  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normWantRaw,
+  );
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
     expectedDuration > 0 ? Math.round(expectedDuration / 10) : 0
-  }`;
+  }::${wantLive ? 'live' : 'studio'}`;
 
   const cached = fullTrackCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
@@ -3654,14 +3710,20 @@ app.get('/api/catalog/full-track', async (req, res) => {
     return;
   }
 
-  const normWantRaw = normalizeClassificationText(rawTitle);
-  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|unplugged|acustico|acoustic)\b/i.test(
-    normWantRaw,
-  );
   const wantRemix = /\b(remix|mix|rework|dub|version)\b/i.test(normWantRaw);
   const wantAltAudio = /\b(karaoke|instrumental|cover|tributo|tribute|piano)\b/i.test(normWantRaw);
   const targetTitleNorm = normalizeMatchKey(cleanTitle);
   const targetArtistNorm = normalizeMatchKey(primaryArtist);
+
+  const LIVE_TITLE_RE =
+    /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|festival|unplugged|tiny\s+desk|bootleg|live\s+at|live\s+from|live\s+in|live\s+on|live\s+session|en\s+gira|gira\s+\d{4}|tour\s+\d{4}|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|bbc\s+session|kexp|soundcheck)\b/i;
+  const LIVE_CHANNEL_RE =
+    /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|concierto|festival)\b/i;
+  const isLiveVideoCandidate = (titleText: string, channelText: string): boolean => {
+    const nt = normalizeClassificationText(titleText || '');
+    const nc = normalizeClassificationText(channelText || '');
+    return LIVE_TITLE_RE.test(nt) || LIVE_CHANNEL_RE.test(nc);
+  };
 
   interface CandidateVideo {
     videoId: string;
@@ -3669,16 +3731,18 @@ app.get('/api/catalog/full-track', async (req, res) => {
     channel: string;
     durationSec?: number;
     isMusicShelf: boolean;
+    isLive: boolean;
     score: number;
   }
 
-  const scoreCandidate = (cand: Omit<CandidateVideo, 'score'>): number => {
+  const scoreCandidate = (cand: Omit<CandidateVideo, 'score' | 'isLive'>): number => {
     let score = cand.isMusicShelf ? 30 : 10;
     const rawCandTitle = cand.title || '';
     const normCandFull = normalizeClassificationText(rawCandTitle);
     const cleanCandNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle);
     const candTitleNorm = normalizeMatchKey(rawCandTitle);
     const candChannelNorm = normalizeMatchKey(cand.channel || '');
+    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '');
 
     if (!wantAltAudio && /\b(karaoke|instrumental|cover|tributo|tribute|reaction|reaccion|tutorial|8-bit|nightcore|slowed|sped up)\b/i.test(normCandFull)) {
       score -= 85;
@@ -3686,11 +3750,11 @@ app.get('/api/catalog/full-track', async (req, res) => {
     if (!wantRemix && /\b(remix|hardcore mix|dj mix|mashup)\b/i.test(normCandFull)) {
       score -= 45;
     }
-    if (!wantLive && /\b(live|directo|en directo|en vivo|ao vivo|concierto)\b/i.test(normCandFull)) {
-      score -= 38;
+    if (!wantLive && candIsLive) {
+      score -= 220;
     }
-    if (wantLive && /\b(live|directo|en directo|en vivo|ao vivo)\b/i.test(normCandFull)) {
-      score += 20;
+    if (wantLive && candIsLive) {
+      score += 30;
     }
 
     if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
@@ -3813,7 +3877,11 @@ app.get('/api/catalog/full-track', async (req, res) => {
           const durText = metaParts.find((p) => /^\d+(?::\d{2}){1,2}$/.test(p));
           const durationSec = parseDurationTextToSec(durText);
           const base = { videoId: vid, title, channel, durationSec, isMusicShelf: true };
-          candidatesById.set(vid, { ...base, score: scoreCandidate(base) });
+          candidatesById.set(vid, {
+            ...base,
+            isLive: isLiveVideoCandidate(title, channel),
+            score: scoreCandidate(base),
+          });
         }
       }
     } catch {
@@ -3877,7 +3945,11 @@ app.get('/api/catalog/full-track', async (req, res) => {
               continue; // skip full albums / 1-hour compilations
             }
             const base = { videoId: vid, title, channel, durationSec, isMusicShelf: false };
-            candidatesById.set(vid, { ...base, score: scoreCandidate(base) });
+            candidatesById.set(vid, {
+              ...base,
+              isLive: isLiveVideoCandidate(title, channel),
+              score: scoreCandidate(base),
+            });
           }
         }
       } catch {
@@ -3885,10 +3957,10 @@ app.get('/api/catalog/full-track', async (req, res) => {
       }
     }
 
-    const sorted = Array.from(candidatesById.values())
-      .filter((c) => c.score >= 10)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+    const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 10);
+    const studioOnly = !wantLive ? allPassing.filter((c) => !c.isLive) : [];
+    const candidatePool = studioOnly.length > 0 ? studioOnly : allPassing;
+    const sorted = candidatePool.sort((a, b) => b.score - a.score).slice(0, 4);
 
     const playableFlags = await Promise.all(sorted.map((c) => isYouTubeEmbedPlayable(c.videoId)));
     const playable = sorted.filter((_, idx) => playableFlags[idx]);
@@ -3902,6 +3974,384 @@ app.get('/api/catalog/full-track', async (req, res) => {
     res.json(payload);
   } catch {
     res.json({ videoIds: [] });
+  }
+});
+
+// ---- Full-length stream resolver & proxy (SoundCloud progressive/HLS fMP4 + Audius) ----
+let serverScClientCache: { id: string; ts: number } = { id: '', ts: 0 };
+let serverScClientInflight: Promise<string | null> | null = null;
+
+async function getServerSoundCloudClientId(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh && serverScClientCache.id && Date.now() - serverScClientCache.ts < 12 * 60 * 60 * 1000) {
+    return serverScClientCache.id;
+  }
+  if (forceRefresh) {
+    serverScClientCache = { id: '', ts: 0 };
+  }
+  if (serverScClientInflight) return serverScClientInflight;
+  serverScClientInflight = (async () => {
+    try {
+      const htmlResp = await fetch('https://soundcloud.com', {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!htmlResp.ok) return null;
+      const html = await htmlResp.text();
+      const scriptUrls = Array.from(
+        html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js/g),
+      )
+        .map((m) => m[0])
+        .slice(-6);
+      const found = await Promise.all(
+        scriptUrls.map((u) =>
+          fetch(u, { signal: AbortSignal.timeout(3000) })
+            .then((r) => (r.ok ? r.text() : ''))
+            .then((txt) => txt.match(/client_id:"([a-zA-Z0-9]{20,40})"/)?.[1] ?? null)
+            .catch(() => null),
+        ),
+      );
+      const cid = found.find((x): x is string => Boolean(x)) ?? null;
+      if (cid) {
+        serverScClientCache = { id: cid, ts: Date.now() };
+      }
+      return cid;
+    } catch {
+      return null;
+    } finally {
+      serverScClientInflight = null;
+    }
+  })();
+  return serverScClientInflight;
+}
+
+const SERVER_BAD_VARIANTS = [
+  'remix', 'rework', 'bootleg', 'mashup', 'edit', 'mix', 'vip', 'flip', 'remake',
+  'slowed', 'sped up', 'nightcore', 'reverb', '8d', 'karaoke', 'instrumental',
+  'cover', 'tribute', 'tributo', 'type beat', 'live', 'directo', 'en vivo',
+  'en directo', 'ao vivo', 'dal vivo', 'concert', 'concierto', 'en concierto',
+  'in concert', 'festival', 'gira', 'unplugged', 'tiny desk', 'live session',
+  'live at', 'live in', 'live from', 'live on', 'acoustic', 'acustico', 'piano',
+  'guitarra', 'guitar', 'violin', 'lofi', 'lo fi', 'hardstyle', 'techno', 'house',
+];
+
+function hasServerUnwantedVariant(wantTitle: string, candText: string): boolean {
+  const wantNorm = normalizeMatchKey(wantTitle);
+  const candNorm = normalizeMatchKey(candText);
+  for (const kw of SERVER_BAD_VARIANTS) {
+    const re = new RegExp(`\\b${kw}\\b`, 'i');
+    if (re.test(candNorm) && !re.test(wantNorm)) return true;
+  }
+  return false;
+}
+
+interface ResolvedServerStream {
+  url: string;
+  isHls: boolean;
+  durationSec?: number;
+  ts: number;
+}
+const resolvedServerStreamCache = new Map<string, ResolvedServerStream>();
+
+async function resolveServerFullAudio(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+): Promise<ResolvedServerStream | null> {
+  if (!title.trim()) return null;
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normalizeClassificationText(title),
+  );
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  const cached = resolvedServerStreamCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+    return cached;
+  }
+
+  const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+
+  type ScItem = {
+    id?: number;
+    title?: string;
+    duration?: number;
+    policy?: string;
+    user?: { username?: string };
+    publisher_metadata?: { artist?: string };
+    media?: {
+      transcodings?: Array<{
+        url?: string;
+        format?: { protocol?: string; mime_type?: string };
+      }>;
+    };
+  };
+
+  const scoreAndPick = (items: ScItem[]) => {
+    const scored: Array<{ score: number; transcodingUrl: string; isHls: boolean; durationSec: number }> = [];
+    for (const item of items) {
+      const durMs = item.duration || 0;
+      if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) continue;
+      if (hasServerUnwantedVariant(title, item.title)) continue;
+      if (!wantLive && item.user?.username && hasServerUnwantedVariant(title, item.user.username)) continue;
+
+      const candTitleClean = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
+      const exactTitle = candTitleClean === wantTitleNorm;
+      const looseTitle =
+        !exactTitle &&
+        wantTitleNorm.length >= 3 &&
+        (candTitleClean.includes(wantTitleNorm) || wantTitleNorm.includes(candTitleClean));
+      if (!exactTitle && !looseTitle) continue;
+
+      const userRaw = item.user?.username || '';
+      const pubRaw = item.publisher_metadata?.artist || '';
+      const userNorm = normalizeMatchKey(userRaw);
+      const pubNorm = normalizeMatchKey(pubRaw);
+      const artistOk =
+        !wantArtistNorm ||
+        userNorm.includes(wantArtistNorm) ||
+        pubNorm.includes(wantArtistNorm) ||
+        normalizeMatchKey(item.title).includes(wantArtistNorm) ||
+        (userRaw && artistNamesMatch(userRaw, primaryArtist)) ||
+        (pubRaw && artistNamesMatch(pubRaw, primaryArtist));
+      if (!artistOk) continue;
+
+      const durSec = Math.round(durMs / 1000);
+      if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 65) {
+        continue;
+      }
+
+      const trans = item.media?.transcodings ?? [];
+      const prog = trans.find(
+        (t) =>
+          t.url &&
+          !/\/preview\b/i.test(t.url) &&
+          t.format?.protocol === 'progressive' &&
+          /mpeg|mp4/i.test(t.format?.mime_type || ''),
+      );
+      const hls = trans.find(
+        (t) =>
+          t.url &&
+          !/\/preview\b/i.test(t.url) &&
+          t.format?.protocol === 'hls' &&
+          !/encrypted/i.test(t.format?.mime_type || '') &&
+          (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
+      );
+      const chosen = prog ?? hls;
+      if (!chosen?.url) continue;
+
+      let score = exactTitle ? 25 : 10;
+      if (pubNorm && wantArtistNorm && pubNorm.includes(wantArtistNorm)) score += 15;
+      if (userNorm && wantArtistNorm && userNorm.includes(wantArtistNorm)) score += 10;
+      if (chosen.format?.protocol === 'progressive') score += 12;
+      if (expectedDurationSec && expectedDurationSec > 60) {
+        score += Math.max(0, 18 - Math.abs(durSec - expectedDurationSec));
+      }
+      scored.push({
+        score,
+        transcodingUrl: chosen.url,
+        isHls: chosen.format?.protocol === 'hls',
+        durationSec: durSec,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  };
+
+  let clientId = await getServerSoundCloudClientId(false);
+  if (clientId) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!clientId) break;
+      try {
+        const srResp = await fetch(
+          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=45&client_id=${encodeURIComponent(clientId)}`,
+          { signal: AbortSignal.timeout(3500) },
+        );
+        if (srResp.status === 401 || srResp.status === 403) {
+          clientId = await getServerSoundCloudClientId(true);
+          continue;
+        }
+        if (srResp.ok) {
+          const sr = (await srResp.json()) as { collection?: ScItem[] };
+          const picks = scoreAndPick(sr.collection ?? []);
+          for (const pick of picks.slice(0, 3)) {
+            const trResp = await fetch(
+              `${pick.transcodingUrl}?client_id=${encodeURIComponent(clientId)}`,
+              { signal: AbortSignal.timeout(2500) },
+            );
+            if (!trResp.ok) continue;
+            const trJson = (await trResp.json()) as { url?: string };
+            if (trJson.url && !/\/preview\b/i.test(trJson.url)) {
+              const out: ResolvedServerStream = {
+                url: trJson.url,
+                isHls: pick.isHls,
+                durationSec: pick.durationSec,
+                ts: Date.now(),
+              };
+              resolvedServerStreamCache.set(cacheKey, out);
+              return out;
+            }
+          }
+        }
+        break;
+      } catch {
+        break;
+      }
+    }
+  }
+
+  return null;
+}
+
+app.get('/api/catalog/resolve-stream', async (req, res) => {
+  const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const durationSecRaw = Number(req.query['durationSec'] || 0);
+  const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
+  const fallbackUrl = typeof req.query['fallbackUrl'] === 'string' ? req.query['fallbackUrl'].trim() : '';
+
+  if (!title) {
+    res.json({ hasFull: false, hasFallback: Boolean(fallbackUrl), streamMode: fallbackUrl ? 'fallback' : 'none', isDirect: false });
+    return;
+  }
+
+  try {
+    const resolved = await resolveServerFullAudio(title, artist, expectedDuration);
+    if (resolved?.url) {
+      res.json({
+        hasFull: true,
+        hasFallback: Boolean(fallbackUrl),
+        streamMode: 'full',
+        isDirect: true,
+        durationSec: resolved.durationSec,
+      });
+      return;
+    }
+  } catch {
+    // Fall through
+  }
+  res.json({
+    hasFull: false,
+    hasFallback: Boolean(fallbackUrl),
+    streamMode: fallbackUrl ? 'fallback' : 'none',
+    isDirect: false,
+  });
+});
+
+app.get('/api/catalog/track-stream', async (req, res) => {
+  const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const mode = typeof req.query['mode'] === 'string' ? req.query['mode'] : 'auto';
+  const durationSecRaw = Number(req.query['durationSec'] || 0);
+  const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
+  const fallbackUrl = typeof req.query['fallbackUrl'] === 'string' ? req.query['fallbackUrl'].trim() : '';
+  const startSec = Math.max(0, Number(req.query['startSec'] || 0) || 0);
+
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  if (mode !== 'fallback' && title) {
+    try {
+      const resolved = await resolveServerFullAudio(title, artist, expectedDuration);
+      if (resolved?.url && !aborted) {
+        if (!resolved.isHls) {
+          const headers: Record<string, string> = {};
+          if (typeof req.headers.range === 'string') headers['Range'] = req.headers.range;
+          const up = await fetch(resolved.url, { headers, signal: AbortSignal.timeout(8000) });
+          if (up.ok && up.body) {
+            res.status(up.status);
+            res.setHeader('Content-Type', up.headers.get('content-type') || 'audio/mpeg');
+            res.setHeader('Accept-Ranges', 'bytes');
+            const cl = up.headers.get('content-length');
+            if (cl) res.setHeader('Content-Length', cl);
+            const cr = up.headers.get('content-range');
+            if (cr) res.setHeader('Content-Range', cr);
+            const reader = up.body.getReader();
+            while (!aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              res.write(Buffer.from(value));
+            }
+            res.end();
+            return;
+          }
+        } else {
+          // Stream unencrypted SoundCloud fMP4 HLS (init.mp4 + dataXXX.m4s) sequentially as audio/mp4
+          const m3u8Resp = await fetch(resolved.url, { signal: AbortSignal.timeout(4500) });
+          if (m3u8Resp.ok && !aborted) {
+            const m3u8 = await m3u8Resp.text();
+            const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/);
+            const initUrl = mapMatch?.[1] || '';
+            const segments: Array<{ dur: number; url: string }> = [];
+            const lines = m3u8.split(/\r?\n/);
+            let nextDur = 10;
+            for (const line of lines) {
+              const t = line.trim();
+              if (t.startsWith('#EXTINF:')) {
+                nextDur = parseFloat(t.slice(8)) || 10;
+              } else if (t.startsWith('http')) {
+                segments.push({ dur: nextDur, url: t });
+              }
+            }
+            if (segments.length > 0 && !aborted) {
+              let startIdx = 0;
+              if (startSec > 1) {
+                let acc = 0;
+                for (let i = 0; i < segments.length; i += 1) {
+                  if (acc + segments[i].dur > startSec) {
+                    startIdx = i;
+                    break;
+                  }
+                  acc += segments[i].dur;
+                }
+              }
+              const isMp4 = Boolean(initUrl);
+              res.status(200);
+              res.setHeader('Content-Type', isMp4 ? 'audio/mp4' : 'audio/mpeg');
+              res.setHeader('Cache-Control', 'no-store');
+              const pipeUrl = async (u: string) => {
+                const sr = await fetch(u, { signal: AbortSignal.timeout(8000) });
+                if (!sr.ok || !sr.body || aborted) return false;
+                const reader = sr.body.getReader();
+                while (!aborted) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (!res.write(Buffer.from(value))) {
+                    await new Promise<void>((r) => res.once('drain', r));
+                  }
+                }
+                return true;
+              };
+              if (initUrl) {
+                await pipeUrl(initUrl);
+              }
+              for (let i = startIdx; i < segments.length && !aborted; i += 1) {
+                await pipeUrl(segments[i].url);
+              }
+              res.end();
+              return;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back below
+    }
+  }
+
+  if (fallbackUrl && /^https?:\/\//i.test(fallbackUrl) && !aborted) {
+    res.redirect(302, fallbackUrl);
+    return;
+  }
+  if (!res.headersSent) {
+    res.status(404).json({ error: 'Stream no disponible' });
   }
 });
 
