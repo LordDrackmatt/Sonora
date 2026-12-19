@@ -560,6 +560,7 @@ class SonoraAudioEngine {
             this.nativeErrorHandled = false;
             return;
           }
+          this.nativeErrorHandled = false;
           this.handleNativeFailure();
         });
         return;
@@ -582,11 +583,10 @@ class SonoraAudioEngine {
 
     if (this.isAndroidNative()) {
       const triedUrls = new Set(triedCandidates.map((c) => c.url));
-      const triedSc = triedCandidates.some((c) => c.videoId.startsWith('sc_'));
-      const triedAud = triedCandidates.some((c) => c.videoId.startsWith('aud_'));
+      const cacheKey = this.getFullTrackCacheKey(track);
+      this.prefetchedNativeCandidates.delete(cacheKey);
       void (async () => {
         if (
-          !(triedSc && triedAud) &&
           this.nativeAltRetryGen !== gen &&
           track.source !== 'catalog' &&
           track.title
@@ -594,10 +594,11 @@ class SonoraAudioEngine {
           this.nativeAltRetryGen = gen;
           const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
           const altRaw = await fetchFullTrackDirectAudioCandidates(
-            [],
+            fallbackIds,
             track.title,
             track.artist,
             expectedDur,
+            true,
           );
           const altCandidates = altRaw.filter((c) => c.url && !triedUrls.has(c.url));
           if (this.playGeneration !== gen || !this.isPlaying) return;
@@ -1842,22 +1843,42 @@ class SonoraAudioEngine {
 
       const queueFull = (candidates: NativeAudioCandidate[], videoIds: string[]) => {
         if (candidates.length === 0) return;
-        this.prefetchedNativeCandidates.set(cacheKey, { ts: Date.now(), candidates, videoIds });
+        const prev = this.prefetchedNativeCandidates.get(cacheKey);
+        const mergedCandidates: NativeAudioCandidate[] = [];
+        const seen = new Set<string>();
+        const pushList = (list: NativeAudioCandidate[]) => {
+          for (const c of list) {
+            if (c?.url && !seen.has(c.url)) {
+              seen.add(c.url);
+              mergedCandidates.push(c);
+            }
+          }
+        };
+        pushList(candidates);
+        if (prev && Date.now() - prev.ts < 20 * 60 * 1000) {
+          pushList(prev.candidates);
+        }
+        const mergedIds = videoIds.length > 0 ? videoIds : (prev?.videoIds ?? []);
+        this.prefetchedNativeCandidates.set(cacheKey, {
+          ts: Date.now(),
+          candidates: mergedCandidates,
+          videoIds: mergedIds,
+        });
         if (this.nativePrefetchSeq !== prefetchSeq) return;
-        const firstId = candidates[0].videoId || '';
+        const firstId = mergedCandidates[0].videoId || '';
         if (queuedFull && (firstId.startsWith('sc_') || firstId.startsWith('aud_'))) {
           return;
         }
         queuedFull = true;
-        const best = candidates[0];
+        const best = mergedCandidates[0];
         const payload = {
           trackId: track.id,
           title: track.title || 'Sonora',
           artist: track.artist || '',
           url: best.url,
           userAgent: best.userAgent,
-          candidates,
-          videoIds,
+          candidates: mergedCandidates,
+          videoIds: mergedIds,
         };
         this.queuedNextNativePayload = payload;
         this.pushNextTrackToNative(payload);
@@ -2147,6 +2168,9 @@ class SonoraAudioEngine {
       if (isAndroidNative) {
         // Keep foreground wakelocks active while resolving stream URL
         this.syncAndroidNativeMedia(true, track);
+        if (this.queuedNextNativePayload?.trackId === track.id) {
+          this.queuedNextNativePayload = null;
+        }
         const cacheKey = this.getFullTrackCacheKey(track);
 
         // Instant playback (0ms network wait) if this track was already prefetched!
@@ -2156,21 +2180,25 @@ class SonoraAudioEngine {
           Date.now() - prefetchedNative.ts < 20 * 60 * 1000 &&
           prefetchedNative.candidates.length > 0
         ) {
-          const firstCached = prefetchedNative.candidates[0];
-          if (
-            await this.playNativeAudioStream(
-              firstCached.url,
-              track,
-              startSec,
-              gen,
-              firstCached.userAgent || NATIVE_VR_USER_AGENT,
-              prefetchedNative.videoIds,
-              prefetchedNative.candidates,
-            )
-          ) {
-            return;
+          for (let i = 0; i < prefetchedNative.candidates.length; i += 1) {
+            const cachedCand = prefetchedNative.candidates[i];
+            if (!cachedCand?.url) continue;
+            if (
+              await this.playNativeAudioStream(
+                cachedCand.url,
+                track,
+                startSec,
+                gen,
+                cachedCand.userAgent || NATIVE_VR_USER_AGENT,
+                prefetchedNative.videoIds,
+                prefetchedNative.candidates.slice(i),
+              )
+            ) {
+              return;
+            }
+            if (this.playGeneration !== gen || !this.isPlaying) return;
           }
-          if (this.playGeneration !== gen || !this.isPlaying) return;
+          this.prefetchedNativeCandidates.delete(cacheKey);
         }
 
         const videoIdsPromise = this.resolveFullTrackIds(track);
@@ -2242,7 +2270,7 @@ class SonoraAudioEngine {
             candidates = await Promise.race([
               Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
               new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1200),
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 2400),
               ),
             ]);
           }
@@ -2257,17 +2285,18 @@ class SonoraAudioEngine {
             videoIds,
           });
         }
-        const first = candidates[0];
-        if (first?.url) {
+        for (let i = 0; i < candidates.length; i += 1) {
+          const cand = candidates[i];
+          if (!cand?.url) continue;
           if (
             await this.playNativeAudioStream(
-              first.url,
+              cand.url,
               track,
               startSec,
               gen,
-              first.userAgent || NATIVE_VR_USER_AGENT,
+              cand.userAgent || NATIVE_VR_USER_AGENT,
               videoIds,
-              candidates,
+              candidates.slice(i),
             )
           ) {
             return;
