@@ -26,6 +26,8 @@ interface FullscreenPlayerProps {
     lines?: LyricLine[];
     plainLines?: string[];
   };
+  lyricsOffsetSec?: number;
+  onAdjustLyricsOffset?: (deltaSec: number) => void;
   isPlaying: boolean;
   positionSec: number;
   durationSec: number;
@@ -49,6 +51,8 @@ interface FullscreenPlayerProps {
 export function FullscreenPlayer({
   track,
   lyricsData,
+  lyricsOffsetSec = 0,
+  onAdjustLyricsOffset,
   isPlaying,
   positionSec,
   durationSec,
@@ -79,9 +83,10 @@ export function FullscreenPlayer({
       ? track.plainLyrics
       : lyricsData?.plainLines ?? [];
 
+  const effectivePosSec = Math.max(0, positionSec + lyricsOffsetSec);
   const activeLyricIndex = syncedLines.findIndex((line, i) => {
     const nextLine = syncedLines[i + 1];
-    return positionSec >= line.timeSec && (!nextLine || positionSec < nextLine.timeSec);
+    return effectivePosSec >= line.timeSec && (!nextLine || effectivePosSec < nextLine.timeSec);
   });
 
   useEffect(() => {
@@ -180,22 +185,48 @@ export function FullscreenPlayer({
               </p>
             </div>
           ) : syncedLines.length > 0 ? (
-            syncedLines.map((line, i) => {
-              const active = i === activeLyricIndex;
-              return (
-                <button
-                  key={`${line.timeSec}-${i}`}
-                  ref={active ? activeLyricRef : undefined}
-                  type="button"
-                  onClick={() => onSeek(line.timeSec)}
-                  className={`text-left text-xl md:text-2xl font-bold leading-snug transition-colors ${
-                    active ? 'text-white' : 'text-white/35 hover:text-white/70'
-                  }`}
-                >
-                  {line.text}
-                </button>
-              );
-            })
+            <>
+              {onAdjustLyricsOffset && (
+                <div className="flex items-center justify-between gap-2 pb-1">
+                  <span className="text-xs text-white/60">
+                    Ajuste letra: {lyricsOffsetSec > 0 ? '+' : ''}
+                    {lyricsOffsetSec.toFixed(1)}s
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onAdjustLyricsOffset(-0.5)}
+                      className="px-2.5 py-1 text-xs font-semibold rounded bg-white/10 hover:bg-white/20 text-white transition-colors"
+                    >
+                      −0.5s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAdjustLyricsOffset(0.5)}
+                      className="px-2.5 py-1 text-xs font-semibold rounded bg-white/10 hover:bg-white/20 text-white transition-colors"
+                    >
+                      +0.5s
+                    </button>
+                  </div>
+                </div>
+              )}
+              {syncedLines.map((line, i) => {
+                const active = i === activeLyricIndex;
+                return (
+                  <button
+                    key={`${line.timeSec}-${i}`}
+                    ref={active ? activeLyricRef : undefined}
+                    type="button"
+                    onClick={() => onSeek(Math.max(0, line.timeSec - lyricsOffsetSec))}
+                    className={`text-left text-xl md:text-2xl font-bold leading-snug transition-colors ${
+                      active ? 'text-white' : 'text-white/35 hover:text-white/70'
+                    }`}
+                  >
+                    {line.text}
+                  </button>
+                );
+              })}
+            </>
           ) : plainLines.length > 0 ? (
             <div className="space-y-3">
               {plainLines.map((line, i) => (
