@@ -645,10 +645,9 @@ class SonoraAudioEngine {
         ) {
           return;
         }
-        if (!fallbackUrl.startsWith('data:audio/wav;base64,')) {
-          const { dataUri } = this.getSynthLoopAssets(track);
-          await this.playNativeAudioStream(dataUri, track, resumePos, gen, '', fallbackIds, undefined, true);
-        }
+        this.isPlaying = false;
+        this.syncAndroidNativeMedia(false, track);
+        this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
       })();
       return;
     }
@@ -1793,17 +1792,19 @@ class SonoraAudioEngine {
     }
 
     if (track.source === 'catalog') {
-      if (this.isAndroidNative()) {
-        const nextUrl = track.previewUrl || this.getSynthLoopAssets(track).dataUri;
+      if (this.isAndroidNative() && track.previewUrl) {
         const payload = {
           trackId: track.id,
           title: track.title || 'Sonora',
           artist: track.artist || '',
-          url: nextUrl,
+          url: track.previewUrl,
           userAgent: '',
         };
         this.queuedNextNativePayload = payload;
         this.pushNextTrackToNative(payload);
+      } else {
+        this.queuedNextNativePayload = null;
+        if (isNativeApp()) this.clearNextTrackOnNative();
       }
       return;
     }
@@ -1858,6 +1859,17 @@ class SonoraAudioEngine {
         if (prev && Date.now() - prev.ts < 20 * 60 * 1000) {
           pushList(prev.candidates);
         }
+        // Prefer official YouTube album streams first, then SoundCloud progressive/HLS, then Audius
+        mergedCandidates.sort((a, b) => {
+          const rank = (c: NativeAudioCandidate) => {
+            const id = c.videoId || '';
+            if (!id.startsWith('sc_') && !id.startsWith('aud_')) return 0;
+            if (id.startsWith('sc_prog_')) return 1;
+            if (id.startsWith('sc_hls_')) return 2;
+            return 3;
+          };
+          return rank(a) - rank(b);
+        });
         const mergedIds = videoIds.length > 0 ? videoIds : (prev?.videoIds ?? []);
         this.prefetchedNativeCandidates.set(cacheKey, {
           ts: Date.now(),
@@ -2075,9 +2087,9 @@ class SonoraAudioEngine {
           if (ok || this.playGeneration !== gen || !this.isPlaying) return;
         }
       } else if (track.source === 'catalog') {
-        const { blobUrl } = this.getSynthLoopAssets(track);
-        const ok = await this.playHtmlAudioStream(blobUrl, track, startSec, gen, [], true);
-        if (ok || this.playGeneration !== gen || !this.isPlaying) return;
+        this.isPlaying = false;
+        this.onErrorCb?.('Audio no disponible para esta pista.');
+        return;
       } else {
         const cacheKey = this.getFullTrackCacheKey(track);
         const prefetched = this.prefetchedStreamMap.get(cacheKey);
@@ -2153,8 +2165,8 @@ class SonoraAudioEngine {
             const pvOk = await this.playHtmlAudioStream(track.previewUrl, track, startSec, gen, cachedIds);
             if (pvOk || this.playGeneration !== gen || !this.isPlaying) return;
           }
-          const { blobUrl } = this.getSynthLoopAssets(track);
-          await this.playHtmlAudioStream(blobUrl, track, startSec, gen, cachedIds, true);
+          this.isPlaying = false;
+          this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
           return;
         }
       }
@@ -2241,7 +2253,7 @@ class SonoraAudioEngine {
             window.clearTimeout(hardTimeout);
             resolve(kind);
           };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 3500);
+          const hardTimeout = window.setTimeout(() => done('timeout'), 2600);
           void ytCandidatesPromise
             .then((cands) => {
               earlyYt = cands;
@@ -2270,7 +2282,7 @@ class SonoraAudioEngine {
             candidates = await Promise.race([
               Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
               new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 2400),
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1200),
               ),
             ]);
           }
@@ -2339,8 +2351,9 @@ class SonoraAudioEngine {
         }
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
-        const { dataUri } = this.getSynthLoopAssets(track);
-        await this.playNativeAudioStream(dataUri, track, startSec, gen, '', videoIds, undefined, true);
+        this.isPlaying = false;
+        this.syncAndroidNativeMedia(false, track);
+        this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
         return;
       } else {
         // Launch YouTube ID search, YouTube player init, and server full-stream lookup IN PARALLEL
@@ -2497,8 +2510,9 @@ class SonoraAudioEngine {
         }
       }
       if (this.playGeneration !== gen || !this.isPlaying) return;
-      const { dataUri } = this.getSynthLoopAssets(track);
-      await this.playNativeAudioStream(dataUri, track, startSec, gen, '', undefined, undefined, true);
+      this.isPlaying = false;
+      this.syncAndroidNativeMedia(false, track);
+      this.onErrorCb?.('Audio no disponible para esta pista.');
       return;
     } else if (isNativeApp()) {
       this.syncAndroidNativeMedia(true, track);
@@ -2746,22 +2760,10 @@ class SonoraAudioEngine {
       this.onErrorCb?.('Audio no disponible para esta emisión.');
       return;
     }
-    if (this.isAndroidNative()) {
-      const { dataUri } = this.getSynthLoopAssets(track);
-      await this.playNativeAudioStream(dataUri, track, startSec, gen, '', undefined, undefined, true);
-      return;
-    }
-    if (this.isMobileAudioFirst() || document.hidden) {
-      const { blobUrl } = this.getSynthLoopAssets(track);
-      await this.playHtmlAudioStream(blobUrl, track, startSec, gen, [], true);
-      return;
-    }
     this.usingPreviewStream = false;
-    this.ensureContext();
-    this.startKeepAlive();
-    this.startSynthLoop();
-    this.startClockLoop();
-    this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
+    this.isPlaying = false;
+    this.syncAndroidNativeMedia(false, track);
+    this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
   }
 
   public pause(): void {
@@ -2858,10 +2860,10 @@ class SonoraAudioEngine {
         }
       });
     } else {
-      this.ensureContext();
-      this.startKeepAlive();
-      this.startSynthLoop();
-      this.startClockLoop();
+      this.isPlaying = false;
+      if (fallbackTrack) {
+        void this.playTrack(fallbackTrack, this.positionSec || startSec);
+      }
     }
   }
 
