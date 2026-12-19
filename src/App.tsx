@@ -262,12 +262,10 @@ export default function App() {
   const [loadingRecommendedStyles, setLoadingRecommendedStyles] = useState(true);
   const [selectedHomeStyle, setSelectedHomeStyle] = useState<string>('rock');
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
-  const [styleMenuAlignRight, setStyleMenuAlignRight] = useState(true);
   const [madeForYouItems, setMadeForYouItems] = useState<
     Array<{ id: string; name: string; coverUrl: string; reasonLabel: string }>
   >([]);
   const [loadingMadeForYou, setLoadingMadeForYou] = useState(false);
-  const styleMenuRef = useRef<HTMLDivElement>(null);
   const [newReleases, setNewReleases] = useState<
     Array<{
       id: string;
@@ -607,7 +605,7 @@ export default function App() {
     return unsub;
   }, []);
 
-  useEffect(() => {
+  const loadRecommendedStyles = useCallback(() => {
     setLoadingRecommendedStyles(true);
     fetchRecommendedStyles()
       .then((styles) => {
@@ -621,7 +619,7 @@ export default function App() {
         }
       })
       .catch(() => {
-        // Ignore network error; Home falls back cleanly
+        // Ignore network error; Home shows clean retry option
       })
       .finally(() => {
         setLoadingRecommendedStyles(false);
@@ -629,14 +627,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    loadRecommendedStyles();
+  }, [loadRecommendedStyles]);
+
+  useEffect(() => {
     if (!styleMenuOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (styleMenuRef.current && !styleMenuRef.current.contains(e.target as Node)) {
-        setStyleMenuOpen(false);
-      }
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setStyleMenuOpen(false);
     };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
   }, [styleMenuOpen]);
 
   const activeNewReleaseArtists = useMemo<ArtistReleaseHint[]>(() => {
@@ -3103,82 +3103,42 @@ export default function App() {
                 })}
               </div>
 
-              {/* Shelf 1: Listas recomendadas por estilos musicales (menú desplazable) */}
-              {(loadingRecommendedStyles || recommendedStyles.length > 0) && (
-                <section className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="text-xl font-bold text-white tracking-tight">
-                      Listas recomendadas por estilos
-                    </h2>
-                    {recommendedStyles.length > 0 && (
-                    <div ref={styleMenuRef} className="relative">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const rect = styleMenuRef.current?.getBoundingClientRect();
-                          setStyleMenuAlignRight(rect ? rect.right >= 260 : false);
-                          setStyleMenuOpen((o) => !o);
-                        }}
-                        className="flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-full bg-[#242424] hover:bg-[#303030] border border-white/15 text-white transition-colors"
-                      >
-                        <span>
-                          {selectedHomeStyle === 'all'
-                            ? 'Todos los estilos'
-                            : recommendedStyles.find((s) => s.id === selectedHomeStyle)?.label ||
-                              'Elegir estilo'}
-                        </span>
-                        <ChevronDown
-                          className={`w-4 h-4 text-zinc-300 transition-transform ${
-                            styleMenuOpen ? 'rotate-180' : ''
-                          }`}
-                        />
-                      </button>
-
-                      {styleMenuOpen && (
-                        <div
-                          className={`absolute ${
-                            styleMenuAlignRight ? 'right-0' : 'left-0'
-                          } mt-2 w-60 max-w-[calc(100vw-2rem)] max-h-64 overflow-y-auto bg-[#282828] border border-white/15 rounded-lg shadow-2xl py-1 z-30`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedHomeStyle('all');
-                              setStyleMenuOpen(false);
-                            }}
-                            className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between hover:bg-white/10 transition-colors ${
-                              selectedHomeStyle === 'all'
-                                ? 'text-[#1db954] font-bold'
-                                : 'text-zinc-200'
-                            }`}
-                          >
-                            <span>Todos los estilos</span>
-                            {selectedHomeStyle === 'all' && <Check className="w-3.5 h-3.5" />}
-                          </button>
-                          <div className="my-1 border-t border-white/10" />
-                          {recommendedStyles.map((st) => (
-                            <button
-                              key={st.id}
-                              type="button"
-                              onClick={() => {
-                                setSelectedHomeStyle(st.id);
-                                setStyleMenuOpen(false);
-                              }}
-                              className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between hover:bg-white/10 transition-colors ${
-                                selectedHomeStyle === st.id
-                                  ? 'text-[#1db954] font-bold'
-                                  : 'text-zinc-200'
-                              }`}
-                            >
-                              <span>{st.label}</span>
-                              {selectedHomeStyle === st.id && <Check className="w-3.5 h-3.5" />}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    )}
-                  </div>
+              {/* Shelf 1: Listas recomendadas por estilos musicales (menú desplegable) */}
+              <section className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="text-xl font-bold text-white tracking-tight">
+                    Listas recomendadas por estilos
+                  </h2>
+                  {recommendedStyles.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setStyleMenuOpen(true)}
+                      aria-haspopup="listbox"
+                      aria-expanded={styleMenuOpen}
+                      className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-full bg-[#242424] hover:bg-[#303030] border border-white/15 text-white transition-colors shrink-0"
+                    >
+                      <span>
+                        {selectedHomeStyle === 'all'
+                          ? 'Todos los estilos'
+                          : recommendedStyles.find((s) => s.id === selectedHomeStyle)?.label ||
+                            'Elegir estilo'}
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 text-zinc-300 transition-transform ${
+                          styleMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  ) : !loadingRecommendedStyles ? (
+                    <button
+                      type="button"
+                      onClick={loadRecommendedStyles}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-full bg-[#242424] hover:bg-[#303030] border border-white/15 text-white transition-colors shrink-0"
+                    >
+                      Reintentar estilos
+                    </button>
+                  ) : null}
+                </div>
 
                   {loadingRecommendedStyles && recommendedStyles.length === 0 ? (
                     <div className="flex gap-2.5 overflow-x-auto pb-2">
@@ -3250,7 +3210,6 @@ export default function App() {
                   </div>
                   )}
                 </section>
-              )}
 
               {/* Shelf 2: Hecho para ti */}
               <section className="space-y-4">
@@ -5245,6 +5204,70 @@ export default function App() {
                   )}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Style Selector Overlay (outside scroll/overflow containers so it is never clipped) */}
+      {styleMenuOpen && recommendedStyles.length > 0 && (
+        <div
+          className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setStyleMenuOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Elegir estilo musical"
+        >
+          <div
+            className="w-[min(340px,calc(100vw-2rem))] max-h-[72dvh] bg-[#242424] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 shrink-0">
+              <h3 className="text-sm font-bold text-white">Elegir estilo musical</h3>
+              <button
+                type="button"
+                onClick={() => setStyleMenuOpen(false)}
+                aria-label="Cerrar menú de estilos"
+                className="p-1 rounded-full text-zinc-300 hover:text-white hover:bg-white/10 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto py-1.5" role="listbox">
+              <button
+                type="button"
+                role="option"
+                aria-selected={selectedHomeStyle === 'all'}
+                onClick={() => {
+                  setSelectedHomeStyle('all');
+                  setStyleMenuOpen(false);
+                }}
+                className={`w-full px-4 py-2.5 text-left text-sm flex items-center justify-between hover:bg-white/10 transition-colors ${
+                  selectedHomeStyle === 'all' ? 'text-[#1db954] font-bold' : 'text-zinc-100'
+                }`}
+              >
+                <span>Todos los estilos</span>
+                {selectedHomeStyle === 'all' && <Check className="w-4 h-4 shrink-0" />}
+              </button>
+              <div className="my-1.5 border-t border-white/10" />
+              {recommendedStyles.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selectedHomeStyle === st.id}
+                  onClick={() => {
+                    setSelectedHomeStyle(st.id);
+                    setStyleMenuOpen(false);
+                  }}
+                  className={`w-full px-4 py-2.5 text-left text-sm flex items-center justify-between hover:bg-white/10 transition-colors ${
+                    selectedHomeStyle === st.id ? 'text-[#1db954] font-bold' : 'text-zinc-100'
+                  }`}
+                >
+                  <span>{st.label}</span>
+                  {selectedHomeStyle === st.id && <Check className="w-4 h-4 shrink-0" />}
+                </button>
+              ))}
             </div>
           </div>
         </div>
