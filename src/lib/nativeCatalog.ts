@@ -1632,14 +1632,22 @@ export async function resolveFullTrackNative(
 
     if (
       !wantAltAudio &&
-      /\b(karaoke|instrumental|cover|tributo|tribute|reaction|reaccion|tutorial|8-bit|nightcore|slowed|sped up)\b/i.test(
+      /\b(karaoke|instrumental|cover|ai\s+cover|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|8-?bit|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic)\b/i.test(
         normCandFull,
       )
     ) {
-      score -= 85;
+      score -= 180;
     }
-    if (!wantRemix && /\b(remix|hardcore mix|dj mix|mashup)\b/i.test(normCandFull)) {
-      score -= 45;
+    if (
+      !wantRemix &&
+      /\b(remix|rmx|dnb|drum\s+(?:and\s+)?bass|dubstep|trance|hardcore\s+mix|dj\s+mix|club\s+mix|extended\s+mix|extended|mashup|mash\s+up|bootleg|rework|flip|edit|mixtape)\b/i.test(
+        normCandFull,
+      )
+    ) {
+      score -= 180;
+    }
+    if (!/\s[x×]\s|\bvs\.?\b/i.test(rawTitle) && /\s[x×]\s|\bvs\.?\b/i.test(rawCandTitle)) {
+      score -= 160;
     }
     if (!wantLive && candIsLive) {
       score -= 220;
@@ -1649,22 +1657,22 @@ export async function resolveFullTrackNative(
     }
 
     if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
-      score += 48;
+      score += 56;
     } else if (
       targetTitleNorm.length >= 3 &&
       (cleanCandNorm.includes(targetTitleNorm) || targetTitleNorm.includes(cleanCandNorm))
     ) {
-      score += 26;
+      score += 24;
     } else {
       const wantTokens = targetTitleNorm.split(/\s+/).filter((t) => t.length >= 2);
       const candTokens = new Set(cleanCandNorm.split(/\s+/));
       const overlap = wantTokens.filter((t) => candTokens.has(t)).length;
       if (wantTokens.length > 0 && overlap === wantTokens.length) {
-        score += 22;
+        score += 18;
       } else if (wantTokens.length >= 2 && overlap >= Math.ceil(wantTokens.length * 0.6)) {
-        score += 8;
+        score += 2;
       } else {
-        score -= 75;
+        score -= 120;
       }
     }
 
@@ -1674,15 +1682,18 @@ export async function resolveFullTrackNative(
         candChannelNorm.includes(targetArtistNorm) ||
         candTitleNorm.includes(targetArtistNorm)
       ) {
-        score += 42;
+        score += 46;
       } else {
-        score -= 12;
+        score -= 120;
       }
       if (candChannelNorm.endsWith('topic') || candChannelNorm.includes(`${targetArtistNorm} topic`)) {
+        score += 55;
+      }
+      if (cand.isMusicShelf && (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm)) {
         score += 22;
       }
       if (/\b(official audio|audio oficial|topic)\b/i.test(normCandFull)) {
-        score += 12;
+        score += 14;
       }
     }
 
@@ -1691,9 +1702,10 @@ export async function resolveFullTrackNative(
         score -= 200;
       } else if (expectedDuration > 45) {
         const diff = Math.abs(cand.durationSec - expectedDuration);
-        if (diff <= 8) score += 32;
-        else if (diff <= 20) score += 18;
-        else if (diff > 90) score -= 32;
+        if (diff <= 6) score += 40;
+        else if (diff <= 14) score += 22;
+        else if (diff <= 25) score += 4;
+        else score -= 95;
       } else if (cand.durationSec > 90 && cand.durationSec < 540) {
         score += 10;
       }
@@ -1708,7 +1720,7 @@ export async function resolveFullTrackNative(
     const ytmJson = (await postYtmJson(
       'search',
       { query: searchQuery, params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV' },
-      2000,
+      2600,
     )) as {
       contents?: {
         tabbedSearchResultsRenderer?: {
@@ -1829,7 +1841,7 @@ export async function resolveFullTrackNative(
       }
     }
 
-    const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 10);
+    const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 35);
     const studioOnly = !wantLive ? allPassing.filter((c) => !c.isLive) : [];
     const candidatePool = studioOnly.length > 0 ? studioOnly : allPassing;
     const sorted = candidatePool.sort((a, b) => b.score - a.score).slice(0, 4);
@@ -2022,9 +2034,49 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'hardstyle',
   'techno',
   'house',
+  'phonk',
+  'drill',
+  'tiktok',
+  'tik tok',
+  'sped',
+  'speed up',
+  'pitch',
+  '16d',
+  '432hz',
+  '432 hz',
+  'earrape',
+  'edit',
+  'rework',
+  'extended',
+  'acapella',
+  'a capella',
+  'vocals only',
+  'demo',
+  'snippet',
+  'preview',
+  'teaser',
+  'reaction',
+  'reaccion',
+  'tutorial',
+  'lesson',
+  'chords',
+  'tabs',
+  'ringtone',
+  'tono',
+  'mixtape',
+  'radio edit',
+  'orchestral',
+  'symphonic',
+  'ai cover',
+  'spanish version',
+  'english version',
+  'version en',
 ];
 
 function hasUnwantedNativeScVariant(wantTitle: string, candidateTitle: string): boolean {
+  if (!/\s[x×]\s|\bvs\.?\b/i.test(wantTitle) && /\s[x×]\s|\bvs\.?\b/i.test(candidateTitle)) {
+    return true;
+  }
   const wantNorm = normalizeMatchKey(wantTitle);
   const candNorm = normalizeMatchKey(candidateTitle);
   for (const kw of NATIVE_SC_VARIANT_KEYWORDS) {
@@ -2303,6 +2355,14 @@ async function resolveSoundCloudCandidatesNative(
         const itemPubRaw = item.publisher_metadata?.artist || '';
         const itemUserNorm = normalizeMatchKey(itemUserRaw);
         const itemPubNorm = normalizeMatchKey(itemPubRaw);
+        if (
+          wantArtistNorm &&
+          itemPubRaw &&
+          !itemPubNorm.includes(wantArtistNorm) &&
+          !artistNamesMatch(itemPubRaw, primaryArtist)
+        ) {
+          continue;
+        }
         const artistMatches =
           !wantArtistNorm ||
           itemUserNorm.includes(wantArtistNorm) ||
@@ -2312,9 +2372,12 @@ async function resolveSoundCloudCandidatesNative(
           (itemPubRaw && artistNamesMatch(itemPubRaw, primaryArtist));
         if (!artistMatches) continue;
 
-        if (expectedDurationSec && expectedDurationSec > 60) {
-          const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-          if (diff > 65) continue;
+        const durDiffSec =
+          expectedDurationSec && expectedDurationSec > 60
+            ? Math.abs(Math.round(durMs / 1000) - expectedDurationSec)
+            : 0;
+        if (expectedDurationSec && expectedDurationSec > 60 && durDiffSec > 22) {
+          continue;
         }
 
         const trans = item.media?.transcodings ?? [];
@@ -2346,13 +2409,14 @@ async function resolveSoundCloudCandidatesNative(
         if (!chosen?.url) continue;
 
         let score = 0;
-        if (titleMatch.exact) score += 20;
-        if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 15;
-        if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 10;
+        if (titleMatch.exact) score += 35;
+        if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 20;
+        if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 12;
         if (chosen.format?.protocol === 'progressive') score += 8;
         if (expectedDurationSec && expectedDurationSec > 60) {
-          const diff = Math.abs(Math.round(durMs / 1000) - expectedDurationSec);
-          score += Math.max(0, 15 - diff);
+          if (durDiffSec <= 4) score += 28;
+          else if (durDiffSec <= 12) score += 16;
+          else score -= 12;
         }
 
         const isHls = chosen.format?.protocol === 'hls';
@@ -2365,7 +2429,11 @@ async function resolveSoundCloudCandidatesNative(
       }
 
       scored.sort((a, b) => b.score - a.score);
-      return scored;
+      const strictOnly =
+        expectedDurationSec && expectedDurationSec > 60
+          ? scored.filter((s) => s.score >= 30)
+          : scored;
+      return strictOnly.length > 0 ? strictOnly : scored;
     };
 
     let activeClientId = await getSoundCloudClientIdNative(false);
@@ -2375,8 +2443,8 @@ async function resolveSoundCloudCandidatesNative(
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!activeClientId) return [];
         const res = await httpRequestText(
-          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=50&client_id=${encodeURIComponent(activeClientId)}`,
-          { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 3200 },
+          `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=35&client_id=${encodeURIComponent(activeClientId)}`,
+          { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2800 },
         );
         if (res.status === 401 || res.status === 403) {
           activeClientId = await getSoundCloudClientIdNative(true);
@@ -2547,14 +2615,15 @@ async function resolveAudiusCandidatesNative(
 
         if (expectedDurationSec && expectedDurationSec > 60) {
           const diff = Math.abs(durSec - expectedDurationSec);
-          if (diff > 65) continue;
+          if (diff > 20) continue;
         }
 
-        let score = titleMatch.exact ? 25 : 12;
-        if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 12;
+        let score = titleMatch.exact ? 30 : 10;
+        if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 15;
         if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
         if (expectedDurationSec && expectedDurationSec > 60) {
-          score += Math.max(0, 15 - Math.abs(durSec - expectedDurationSec));
+          const diff = Math.abs(durSec - expectedDurationSec);
+          score += Math.max(0, 20 - diff);
         }
         scored.push({ id: item.id, score });
       }
@@ -2778,7 +2847,7 @@ export async function resolveNativeDirectAudioCandidates(
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 1800,
+      timeoutMs: 2200,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
