@@ -430,8 +430,8 @@ public class SonoraMediaService extends Service {
             String ua = currentUserAgent;
             DefaultHttpDataSource.Factory factory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(12000)
-                .setReadTimeoutMs(20000)
+                .setConnectTimeoutMs(4500)
+                .setReadTimeoutMs(8000)
                 .setDefaultRequestProperties(Collections.singletonMap("Accept", "*/*"));
             if (ua != null && !ua.trim().isEmpty()) {
                 factory.setUserAgent(ua.trim());
@@ -443,7 +443,7 @@ public class SonoraMediaService extends Service {
         DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(getApplicationContext(), httpFactory);
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20000, 90000, 400, 1500)
+            .setBufferDurationsMs(20000, 90000, 250, 1000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build();
 
@@ -859,8 +859,8 @@ public class SonoraMediaService extends Service {
             : "Sonora/1.1 (Linux; Android)";
         DataSource.Factory httpFactory = () -> new DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(12000)
-            .setReadTimeoutMs(20000)
+            .setConnectTimeoutMs(4500)
+            .setReadTimeoutMs(8000)
             .setDefaultRequestProperties(Collections.singletonMap("Accept", "*/*"))
             .setUserAgent(effectiveUa)
             .createDataSource();
