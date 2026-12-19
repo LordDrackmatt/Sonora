@@ -1645,6 +1645,29 @@ class SonoraAudioEngine {
 
     this.ytFailedGen = gen;
     this.stopYtOnly(true);
+    if (!isNativeApp() && hasBackendServer()) {
+      const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+      void this.resolveServerStreamCached(track, this.ytCandidates).then((st) => {
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+        if (st.hasFull && st.isDirect) {
+          const fullUrl = buildTrackStreamUrl({
+            videoIds: this.ytCandidates,
+            title: track.title,
+            artist: track.artist,
+            durationSec: expectedDur,
+            mode: 'full',
+          });
+          void this.playHtmlAudioStream(fullUrl, track, 0, gen, this.ytCandidates).then((ok) => {
+            if (!ok && this.playGeneration === gen && this.isPlaying) {
+              void this.playPreviewOrSynth(track, 0, gen);
+            }
+          });
+          return;
+        }
+        void this.playPreviewOrSynth(track, 0, gen);
+      });
+      return;
+    }
     void this.playPreviewOrSynth(track, 0, gen);
   }
 
@@ -1891,6 +1914,38 @@ class SonoraAudioEngine {
     }
   }
 
+  public warmTrack(track: Track | null | undefined): void {
+    if (!track || track.source === 'catalog' || track.source === 'radio' || track.source === 'podcast') {
+      return;
+    }
+    const cacheKey = this.getFullTrackCacheKey(track);
+    const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+    if (this.isAndroidNative()) {
+      const existing = this.prefetchedNativeCandidates.get(cacheKey);
+      if (existing && Date.now() - existing.ts < 20 * 60 * 1000 && existing.candidates.length > 0) {
+        return;
+      }
+      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur);
+      void altPromise
+        .then((cands) => {
+          if (cands.length > 0) {
+            this.prefetchedNativeCandidates.set(cacheKey, {
+              ts: Date.now(),
+              candidates: cands,
+              videoIds: this.fullTrackCache.get(cacheKey) ?? [],
+            });
+          }
+        })
+        .catch(() => {});
+      void this.resolveFullTrackIds(track).catch(() => {});
+      return;
+    }
+    if (hasBackendServer()) {
+      void this.resolveServerStreamCached(track, []).catch(() => {});
+    }
+    void this.resolveFullTrackIds(track).catch(() => {});
+  }
+
   private startYouTubePlayback(
     videoIds: string[],
     player: YTPlayerInstance,
@@ -2098,7 +2153,7 @@ class SonoraAudioEngine {
         const prefetchedNative = this.prefetchedNativeCandidates.get(cacheKey);
         if (
           prefetchedNative &&
-          Date.now() - prefetchedNative.ts < 10 * 60 * 1000 &&
+          Date.now() - prefetchedNative.ts < 20 * 60 * 1000 &&
           prefetchedNative.candidates.length > 0
         ) {
           const firstCached = prefetchedNative.candidates[0];
@@ -2158,7 +2213,7 @@ class SonoraAudioEngine {
             window.clearTimeout(hardTimeout);
             resolve(kind);
           };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 3600);
+          const hardTimeout = window.setTimeout(() => done('timeout'), 3500);
           void ytCandidatesPromise
             .then((cands) => {
               earlyYt = cands;
@@ -2184,11 +2239,10 @@ class SonoraAudioEngine {
         } else {
           candidates = mergeUnique([earlyYt, earlyAlt]);
           if (candidates.length === 0) {
-            // Wait up to 2.2s more for full-track candidates before EVER considering a 30s preview
             candidates = await Promise.race([
               Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
               new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 2200),
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1200),
               ),
             ]);
           }
