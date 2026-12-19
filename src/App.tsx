@@ -2351,30 +2351,15 @@ export default function App() {
     const out: RecentHomeContext[] = [];
     const seen = new Set<string>();
     for (const item of recentContexts) {
-      const key = `${item.kind}:${item.id.toLowerCase()}`;
+      if (item.kind !== 'playlist') continue;
+      const key = item.id.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(item);
       if (out.length >= 6) return out;
     }
-    for (const h of history) {
-      const primaryArtist = (h.artist || '').split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
-      if (!primaryArtist || primaryArtist === 'Radio' || primaryArtist === 'Podcast') continue;
-      const key = `artist:${primaryArtist.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        kind: 'artist',
-        id: primaryArtist,
-        name: primaryArtist,
-        coverUrl: h.coverUrl || followedArtistMeta[primaryArtist]?.coverUrl || '',
-        artistId: followedArtistMeta[primaryArtist]?.artistId,
-        playedAtMs: h.playedAtMs,
-      });
-      if (out.length >= 6) return out;
-    }
     return out;
-  }, [recentContexts, history, followedArtistMeta]);
+  }, [recentContexts]);
 
   const savedPlaylistIdsSet = useMemo(() => new Set(playlists.map((p) => p.id)), [playlists]);
   const savedPlaylistNamesSet = useMemo(
@@ -3181,24 +3166,19 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Recent Playlists & Artists Quick-Play Grid */}
+              {/* Recent 6 Played Playlists Quick-Play Grid */}
               {recentHomeItems.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                   {recentHomeItems.map((item) => {
-                    const isPlaylist = item.kind === 'playlist';
-                    const localPl = isPlaylist ? playlists.find((p) => p.id === item.id) : undefined;
-                    const cachedPl = isPlaylist ? localPl ?? remotePlaylistsById[item.id] : undefined;
+                    const localPl = playlists.find((p) => p.id === item.id);
+                    const cachedPl = localPl ?? remotePlaylistsById[item.id];
                     const cover = cachedPl?.coverUrl || item.coverUrl;
                     return (
                       <div
-                        key={`${item.kind}-${item.id}`}
+                        key={`playlist-${item.id}`}
                         onClick={() => {
-                          if (isPlaylist) {
-                            if (cachedPl) navigateTo({ type: 'playlist', playlistId: cachedPl.id });
-                            else void openRemotePlaylist(item.id, false);
-                          } else {
-                            void openArtist(item.name, item.artistId);
-                          }
+                          if (cachedPl) navigateTo({ type: 'playlist', playlistId: cachedPl.id });
+                          else void openRemotePlaylist(item.id, false);
                         }}
                         className="group flex items-center justify-between gap-2.5 bg-white/[0.08] hover:bg-white/[0.15] rounded overflow-hidden cursor-pointer transition-colors pr-2.5"
                       >
@@ -3206,76 +3186,31 @@ export default function App() {
                           <CoverImage
                             src={cover}
                             alt={item.name}
-                            sizeClass={`w-11 h-11 shrink-0 ${isPlaylist ? '' : 'rounded-full'}`}
+                            sizeClass="w-11 h-11 shrink-0"
                           />
-                          <div className="min-w-0">
-                            <p className="text-xs font-bold text-white truncate">{item.name}</p>
-                            <p className="text-[10px] text-zinc-400 truncate">
-                              {isPlaylist ? 'Lista' : 'Artista'}
-                            </p>
-                          </div>
+                          <p className="text-xs font-bold text-white truncate">{item.name}</p>
                         </div>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (isPlaylist) {
-                              if (cachedPl) {
-                                const plTracks = cachedPl.trackIds
-                                  .map((id) => tracksById[id])
-                                  .filter((t): t is Track => Boolean(t));
-                                if (plTracks[0]) {
-                                  recordRecentContext({
-                                    kind: 'playlist',
-                                    id: cachedPl.id,
-                                    name: cachedPl.name,
-                                    coverUrl: cachedPl.coverUrl || plTracks[0].coverUrl || '',
-                                    isRemote: item.isRemote,
-                                  });
-                                  playTrackNow(plTracks[0], plTracks);
-                                  return;
-                                }
+                            if (cachedPl) {
+                              const plTracks = cachedPl.trackIds
+                                .map((id) => tracksById[id])
+                                .filter((t): t is Track => Boolean(t));
+                              if (plTracks[0]) {
+                                recordRecentContext({
+                                  kind: 'playlist',
+                                  id: cachedPl.id,
+                                  name: cachedPl.name,
+                                  coverUrl: cachedPl.coverUrl || plTracks[0].coverUrl || '',
+                                  isRemote: item.isRemote,
+                                });
+                                playTrackNow(plTracks[0], plTracks);
+                                return;
                               }
-                              void openRemotePlaylist(item.id, true);
-                            } else {
-                              void (async () => {
-                                const artistKey = item.artistId || item.name;
-                                const dyn = dynamicArtists[artistKey] ?? dynamicArtists[item.name];
-                                if (dyn?.tracks?.length) {
-                                  recordRecentContext({
-                                    kind: 'artist',
-                                    id: item.name,
-                                    name: dyn.name || item.name,
-                                    coverUrl: dyn.coverUrl || item.coverUrl || '',
-                                    artistId: dyn.id || item.artistId,
-                                  });
-                                  playTrackNow(dyn.tracks[0], dyn.tracks);
-                                  return;
-                                }
-                                try {
-                                  const data = await fetchArtistCatalog(item.name, item.artistId);
-                                  if (data.tracks?.length) {
-                                    setTracksById((prev) => {
-                                      const next = { ...prev };
-                                      for (const t of data.tracks) next[t.id] = t;
-                                      return next;
-                                    });
-                                    recordRecentContext({
-                                      kind: 'artist',
-                                      id: item.name,
-                                      name: data.artist?.name || item.name,
-                                      coverUrl: data.artist?.coverUrl || item.coverUrl || '',
-                                      artistId: data.artist?.id || item.artistId,
-                                    });
-                                    playTrackNow(data.tracks[0], data.tracks);
-                                  } else {
-                                    void openArtist(item.name, item.artistId);
-                                  }
-                                } catch {
-                                  void openArtist(item.name, item.artistId);
-                                }
-                              })();
                             }
+                            void openRemotePlaylist(item.id, true);
                           }}
                           aria-label={`Reproducir ${item.name}`}
                           className="w-8 h-8 rounded-full bg-[#1ed760] text-black flex items-center justify-center opacity-0 group-hover:opacity-100 hover:scale-105 transition-all shrink-0 shadow-xl"
