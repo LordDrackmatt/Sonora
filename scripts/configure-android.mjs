@@ -429,7 +429,7 @@ public class SonoraMediaService extends Service {
         DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(getApplicationContext(), httpFactory);
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-            .setBufferDurationsMs(25000, 90000, 1500, 3500)
+            .setBufferDurationsMs(20000, 90000, 400, 1500)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build();
 
