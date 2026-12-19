@@ -1954,12 +1954,19 @@ const nativeScCandidatesCache = new Map<
 >();
 const NATIVE_SC_VARIANT_KEYWORDS = [
   'remix',
+  'rmx',
+  'dnb',
+  'drum bass',
+  'drum and bass',
+  'dubstep',
+  'trance',
   'bootleg',
   'slowed',
   'reverb',
   'sped up',
   'nightcore',
   'mashup',
+  'mash up',
   'megamix',
   'dj mix',
   'club mix',
@@ -2215,6 +2222,7 @@ async function getSoundCloudClientIdNative(forceRefresh = false): Promise<string
 export function prewarmNativeAudioResolvers(): void {
   if (!isNative()) return;
   void getSoundCloudClientIdNative();
+  void getYouTubeVisitorContext();
 }
 
 const inflightScCandidates = new Map<string, Promise<NativeAudioCandidate[]>>();
@@ -2223,6 +2231,7 @@ async function resolveSoundCloudCandidatesNative(
   title: string,
   artist: string,
   expectedDurationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
@@ -2234,12 +2243,16 @@ async function resolveSoundCloudCandidatesNative(
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
     wantLiveSc ? 'live' : 'studio'
   }`;
-  const cached = nativeScCandidatesCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 20 * 60 * 1000 && cached.candidates.length > 0) {
-    return cached.candidates;
+  if (forceRefresh) {
+    nativeScCandidatesCache.delete(cacheKey);
+  } else {
+    const cached = nativeScCandidatesCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 20 * 60 * 1000 && cached.candidates.length > 0) {
+      return cached.candidates;
+    }
+    const inflight = inflightScCandidates.get(cacheKey);
+    if (inflight) return inflight;
   }
-  const inflight = inflightScCandidates.get(cacheKey);
-  if (inflight) return inflight;
 
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
@@ -2318,7 +2331,16 @@ async function resolveSoundCloudCandidatesNative(
             !/\/preview\b/i.test(t.url) &&
             t.format?.protocol === 'hls' &&
             !/encrypted/i.test(t.format?.mime_type || '') &&
-            (/mp4/i.test(t.format?.mime_type || '') || /mpeg/i.test(t.format?.mime_type || '')),
+            !/mpegurl/i.test(t.format?.mime_type || '') &&
+            /mp4/i.test(t.format?.mime_type || ''),
+        ) ?? trans.find(
+          (t) =>
+            t.url &&
+            !/\/preview\b/i.test(t.url) &&
+            t.format?.protocol === 'hls' &&
+            !/encrypted/i.test(t.format?.mime_type || '') &&
+            /mpeg/i.test(t.format?.mime_type || '') &&
+            !/mpegurl/i.test(t.format?.mime_type || ''),
         );
         const chosen = prog ?? hls;
         if (!chosen?.url) continue;
@@ -2379,17 +2401,35 @@ async function resolveSoundCloudCandidatesNative(
         }
 
         const top = scored.slice(0, 4);
-        const cidForResolve = activeClientId;
-        if (!cidForResolve) return [];
+        if (!activeClientId) return [];
+        const resolveTranscodingUrl = async (transcodingUrl: string): Promise<string | null> => {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (!activeClientId) return null;
+            const res = await httpRequestText(
+              `${transcodingUrl}?client_id=${encodeURIComponent(activeClientId)}`,
+              { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2600 },
+            );
+            if (res.status === 401 || res.status === 403) {
+              activeClientId = await getSoundCloudClientIdNative(true);
+              continue;
+            }
+            if (!res.ok || !res.text) return null;
+            try {
+              const uJson = JSON.parse(res.text) as { url?: string };
+              if (!uJson?.url || /\/preview\b/i.test(uJson.url)) return null;
+              return uJson.url;
+            } catch {
+              return null;
+            }
+          }
+          return null;
+        };
         const resolvedList = await Promise.all(
           top.map(async (cand) => {
-            const uJson = await fetchJsonSafe<{ url?: string }>(
-              `${cand.transcodingUrl}?client_id=${encodeURIComponent(cidForResolve)}`,
-              { timeoutMs: 2600 },
-            );
-            if (!uJson?.url || /\/preview\b/i.test(uJson.url)) return null;
+            const url = await resolveTranscodingUrl(cand.transcodingUrl);
+            if (!url) return null;
             return {
-              url: uJson.url,
+              url,
               userAgent: 'Sonora/1.1',
               videoId: cand.trackId,
             } satisfies NativeAudioCandidate;
@@ -2426,6 +2466,7 @@ async function resolveAudiusCandidatesNative(
   title: string,
   artist: string,
   expectedDurationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
@@ -2437,12 +2478,16 @@ async function resolveAudiusCandidatesNative(
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
     wantLiveAud ? 'live' : 'studio'
   }`;
-  const cached = nativeAudiusCandidatesCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 25 * 60 * 1000 && cached.candidates.length > 0) {
-    return cached.candidates;
+  if (forceRefresh) {
+    nativeAudiusCandidatesCache.delete(cacheKey);
+  } else {
+    const cached = nativeAudiusCandidatesCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 25 * 60 * 1000 && cached.candidates.length > 0) {
+      return cached.candidates;
+    }
+    const inflight = inflightAudiusCandidates.get(cacheKey);
+    if (inflight) return inflight;
   }
-  const inflight = inflightAudiusCandidates.get(cacheKey);
-  if (inflight) return inflight;
 
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
@@ -2543,10 +2588,11 @@ export async function resolveAltDirectAudioCandidatesNative(
   title: string,
   artist: string,
   durationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
-  const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec);
-  const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec);
+  const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh);
+  const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh);
   const collected: NativeAudioCandidate[] = [];
   const seenUrls = new Set<string>();
   const pushUnique = (list: NativeAudioCandidate[]) => {
@@ -2624,9 +2670,13 @@ export async function resolveNativeDirectAudioCandidates(
   title?: string,
   artist?: string,
   durationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || (videoIds.length === 0 && !title)) return [];
   const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 2);
+  if (forceRefresh) {
+    for (const vid of validIds) directAudioCandidatesCache.delete(vid);
+  }
 
   const cleanPlayerUrl = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
@@ -2702,25 +2752,33 @@ export async function resolveNativeDirectAudioCandidates(
     },
   };
 
+  const visitorCtxPromise =
+    validIds.length > 0 ? getYouTubeVisitorContext(validIds[0]) : Promise.resolve({ visitorData: '', apiKey: '' });
+
   const queryClient = async (
     videoId: string,
     cfg: MobileClientConfig,
+    visitorData: string,
   ): Promise<NativeAudioCandidate[]> => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'User-Agent': cfg.ua,
+      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
       ...(cfg.headers || {}),
     };
+    const clientPayload = visitorData
+      ? { ...cfg.client, visitorData }
+      : cfg.client;
     const res = await fetchJsonSafe<InnertubePlayerResponse>(cleanPlayerUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        context: { client: cfg.client },
+        context: { client: clientPayload },
         videoId,
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 1500,
+      timeoutMs: 1800,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
@@ -2738,29 +2796,39 @@ export async function resolveNativeDirectAudioCandidates(
 
   // Start SoundCloud & Audius lookups in parallel immediately so fallback adds zero latency if YouTube fails
   const scPromise = title
-    ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec)
+    ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh)
     : Promise.resolve<NativeAudioCandidate[]>([]);
   const audPromise = title
-    ? resolveAudiusCandidatesNative(title, artist || '', durationSec)
+    ? resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh)
     : Promise.resolve<NativeAudioCandidate[]>([]);
 
   let ytCollected: NativeAudioCandidate[] = [];
   if (validIds.length > 0) {
-    const cachedHit = validIds
-      .map((vid) => directAudioCandidatesCache.get(vid))
-      .find((c) => c && Date.now() - c.ts < 90 * 60 * 1000 && c.candidates.length > 0);
+    const cachedHit = forceRefresh
+      ? undefined
+      : validIds
+          .map((vid) => directAudioCandidatesCache.get(vid))
+          .find((c) => c && Date.now() - c.ts < 90 * 60 * 1000 && c.candidates.length > 0);
     if (cachedHit) {
       ytCollected = cachedHit.candidates;
     } else {
+      const { visitorData } = await Promise.race([
+        visitorCtxPromise,
+        new Promise<{ visitorData: string; apiKey: string }>((resolve) =>
+          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 700),
+        ),
+      ]);
       const primaryResults = await Promise.all(
-        validIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg))),
+        validIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg, visitorData))),
       );
       const perBatch: NativeAudioCandidate[] = [];
       for (const list of primaryResults) {
         perBatch.push(...list);
       }
       if (perBatch.length === 0) {
-        const fbResults = await Promise.all(validIds.map((vid) => queryClient(vid, fallbackClient)));
+        const fbResults = await Promise.all(
+          validIds.map((vid) => queryClient(vid, fallbackClient, visitorData)),
+        );
         for (const list of fbResults) {
           perBatch.push(...list);
         }

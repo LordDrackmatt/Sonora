@@ -242,10 +242,11 @@ export async function fetchAltTrackDirectAudioCandidates(
   title: string,
   artist: string,
   durationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNativeApp() || !title.trim()) return [];
   try {
-    return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec);
+    return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec, forceRefresh);
   } catch {
     return [];
   }
@@ -256,10 +257,17 @@ export async function fetchFullTrackDirectAudioCandidates(
   title?: string,
   artist?: string,
   durationSec?: number,
+  forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNativeApp() || (videoIds.length === 0 && !title)) return [];
   try {
-    return await resolveNativeDirectAudioCandidates(videoIds, title, artist, durationSec);
+    return await resolveNativeDirectAudioCandidates(
+      videoIds,
+      title,
+      artist,
+      durationSec,
+      forceRefresh,
+    );
   } catch {
     return [];
   }
