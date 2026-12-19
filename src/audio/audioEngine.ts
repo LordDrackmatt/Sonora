@@ -716,7 +716,7 @@ class SonoraAudioEngine {
           .then((st) => this.applyNativePolledState(st || {}))
           .catch(() => {});
       }
-    }, 350);
+    }, 180);
   }
 
   private clearNativePollTimer(): void {
