@@ -1372,6 +1372,7 @@ class SonoraAudioEngine {
     streamMode: 'full' | 'fallback' | 'none';
     videoIds: string[];
     directUrl?: string;
+    isDirect?: boolean;
   }> {
     const cacheKey = this.getFullTrackCacheKey(track);
     const cached = this.prefetchedStreamMap.get(cacheKey);
@@ -1662,13 +1663,13 @@ class SonoraAudioEngine {
           // Ignore nudge failure
         }
       }
-    }, 1500);
+    }, 1200);
     this.ytWatchdogTimer = window.setTimeout(() => {
       if (this.playGeneration !== gen || !this.usingYouTubeStream || !this.isPlaying) return;
       const state = this.ytPlayer?.getPlayerState?.();
       if (this.ytHasStartedPlaying || state === 1 || state === 3) return;
       this.handleYtError();
-    }, 4200);
+    }, 3000);
   }
 
   private clearYtPollTimer(): void {
@@ -2081,14 +2082,16 @@ class SonoraAudioEngine {
         const raceOutcome = await new Promise<'yt' | 'alt' | 'timeout'>((resolve) => {
           let settled = false;
           let altGrace: number | null = null;
+          let hlsGrace: number | null = null;
           const done = (kind: 'yt' | 'alt' | 'timeout') => {
             if (settled) return;
             settled = true;
             if (altGrace !== null) window.clearTimeout(altGrace);
+            if (hlsGrace !== null) window.clearTimeout(hlsGrace);
             window.clearTimeout(hardTimeout);
             resolve(kind);
           };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 3500);
+          const hardTimeout = window.setTimeout(() => done('timeout'), 2400);
           void ytCandidatesPromise
             .then((cands) => {
               earlyYt = cands;
@@ -2100,8 +2103,10 @@ class SonoraAudioEngine {
               earlyAlt = cands;
               const hasDirectProgressive = cands.some((c) => !c.videoId.startsWith('sc_hls_'));
               if (hasDirectProgressive && !altGrace) {
-                // Give YouTube a brief 180ms grace window, then start SoundCloud/Audius MP3 immediately
-                altGrace = window.setTimeout(() => done('alt'), 180);
+                // Start SoundCloud/Audius MP3 almost immediately instead of waiting on YouTube
+                altGrace = window.setTimeout(() => done('alt'), 100);
+              } else if (cands.length > 0 && !hlsGrace) {
+                hlsGrace = window.setTimeout(() => done('alt'), 650);
               }
             })
             .catch(() => {});
@@ -2117,8 +2122,17 @@ class SonoraAudioEngine {
           const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
           candidates = mergeUnique([earlyYt, altProg, altHls]);
         } else {
-          const [ytAll, altAll] = await Promise.all([ytCandidatesPromise, directAltPromise]);
-          candidates = mergeUnique([ytAll, altAll]);
+          // Never stall on a trailing Promise.all — take whatever already arrived or wait at most 800ms
+          candidates = mergeUnique([earlyYt, earlyAlt]);
+          if (candidates.length === 0) {
+            const extra = await Promise.race([
+              Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
+              new Promise<NativeAudioCandidate[]>((resolve) =>
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 800),
+              ),
+            ]);
+            candidates = extra;
+          }
         }
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
@@ -2180,6 +2194,30 @@ class SonoraAudioEngine {
         await this.playNativeAudioStream(dataUri, track, startSec, gen, '', videoIds, undefined, true);
         return;
       } else {
+        // On web with a backend server, start server full-stream lookup IMMEDIATELY in parallel
+        // so direct full-length HTTP audio starts in ~0.5-1.2s without waiting for YouTube iframe Error 150!
+        if (!isNativeApp() && hasBackendServer()) {
+          const serverDirectPromise = this.resolveServerStreamCached(track, []);
+          const fastServerStatus = await Promise.race([
+            serverDirectPromise,
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+          ]);
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (fastServerStatus?.hasFull && fastServerStatus.isDirect) {
+            const fullUrl = buildTrackStreamUrl({
+              videoIds: fastServerStatus.videoIds,
+              title: track.title,
+              artist: track.artist,
+              durationSec: expectedDur,
+              mode: 'full',
+            });
+            const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, fastServerStatus.videoIds);
+            if (fullOk) return;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (!isMobileAudioFirst) this.holdHtmlAudioSession();
+          }
+        }
+
         const videoIdsPromise = this.resolveFullTrackIds(track);
         const playerPromise =
           document.hidden || isNativeApp() ? Promise.resolve(null) : this.ensureYouTubePlayer();
@@ -2220,19 +2258,30 @@ class SonoraAudioEngine {
           }
         }
 
-        // Foreground web playback: start YouTube stream immediately while pre-resolving full server stream in parallel
-        if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
-          if (hasBackendServer()) {
-            void this.resolveServerStreamCached(track, videoIds);
-          }
-          if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
-            return;
-          }
-        }
-
+        // Foreground web playback: start full server stream immediately if already resolved, else YouTube
         if (hasBackendServer()) {
           const resolvedStatus = await this.resolveServerStreamCached(track, videoIds);
           if (this.playGeneration !== gen || !this.isPlaying) return;
+
+          if (resolvedStatus.hasFull && resolvedStatus.isDirect) {
+            const fullUrl = buildTrackStreamUrl({
+              videoIds,
+              title: track.title,
+              artist: track.artist,
+              durationSec: expectedDur,
+              mode: 'full',
+            });
+            const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, videoIds);
+            if (fullOk) return;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (!isMobileAudioFirst) this.holdHtmlAudioSession();
+          }
+
+          if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
+            if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
+              return;
+            }
+          }
 
           if (resolvedStatus.hasFull) {
             const fullUrl = buildTrackStreamUrl({
@@ -2350,7 +2399,7 @@ class SonoraAudioEngine {
         };
         const onOk = () => done(true);
         const onErr = () => done(false);
-        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 10000);
+        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 7000);
 
         audio.addEventListener('playing', onOk, { once: true });
         audio.addEventListener('canplay', onOk, { once: true });
