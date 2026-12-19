@@ -22,6 +22,7 @@ import {
   NATIVE_VR_USER_AGENT,
   resolveFullTrackNative,
   resolveFallbackAudioUrlNative,
+  resolveAltDirectAudioCandidatesNative,
   resolveNativeDirectAudioCandidates,
   resolveNativeDirectAudioUrl,
   resolvePlayableRadioStreamNative,
@@ -232,6 +233,19 @@ export async function fetchFallbackAudioUrl(
   artist: string,
 ): Promise<string | null> {
   return resolveFallbackAudioUrlNative(title, artist);
+}
+
+export async function fetchAltTrackDirectAudioCandidates(
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNativeApp() || !title.trim()) return [];
+  try {
+    return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec);
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchFullTrackDirectAudioCandidates(
