@@ -2,7 +2,6 @@ import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   buildTrackStreamUrl,
   fetchAltTrackDirectAudioCandidates,
-  fetchFallbackAudioUrl,
   fetchFullTrackDirectAudioCandidates,
   fetchFullTrackVideoIds,
   getNativePlatform,
@@ -626,28 +625,18 @@ class SonoraAudioEngine {
             title: track.title,
             artist: track.artist,
             durationSec: track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined,
-            mode: 'auto',
-            fallbackUrl: track.previewUrl,
+            mode: 'full',
           });
           if (await this.playNativeAudioStream(proxyAutoUrl, track, resumePos, gen, 'Sonora/1.1', fallbackIds)) {
             return;
           }
         }
-        const previewOrFetched =
-          track.previewUrl && track.previewUrl !== fallbackUrl
-            ? track.previewUrl
-            : await fetchFallbackAudioUrl(track.title, track.artist);
-        if (this.playGeneration !== gen || !this.isPlaying) return;
-        if (
-          previewOrFetched &&
-          previewOrFetched !== fallbackUrl &&
-          (await this.playNativeAudioStream(previewOrFetched, track, resumePos, gen, '', fallbackIds))
-        ) {
-          return;
-        }
+        // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
-        this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
+        this.onErrorCb?.(
+          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+        );
       })();
       return;
     }
@@ -977,8 +966,7 @@ class SonoraAudioEngine {
             title: track.title,
             artist: track.artist,
             durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
-            mode: 'auto',
-            fallbackUrl: track.previewUrl,
+            mode: 'full',
           })
         : '');
 
@@ -1929,17 +1917,6 @@ class SonoraAudioEngine {
     void this.resolveFullTrackIds(track).then(async (ids) => {
       if (hasBackendServer()) {
         await this.resolveServerStreamCached(track, ids);
-      } else if (!track.previewUrl) {
-        const directUrl = await fetchFallbackAudioUrl(track.title, track.artist);
-        if (directUrl) {
-          this.prefetchedStreamMap.set(cacheKey, {
-            hasFull: false,
-            hasFallback: true,
-            streamMode: 'fallback',
-            videoIds: ids,
-            directUrl,
-          });
-        }
       }
     });
     if (!isNativeApp()) {
@@ -2093,7 +2070,7 @@ class SonoraAudioEngine {
       } else {
         const cacheKey = this.getFullTrackCacheKey(track);
         const prefetched = this.prefetchedStreamMap.get(cacheKey);
-        if (prefetched && (prefetched.hasFull || (prefetched.hasFallback && document.hidden))) {
+        if (prefetched && prefetched.hasFull) {
           this.ytResumeCandidates = prefetched.videoIds;
           const fastUrl = prefetched.directUrl
             ? prefetched.directUrl
@@ -2102,8 +2079,7 @@ class SonoraAudioEngine {
                 title: track.title,
                 artist: track.artist,
                 durationSec: expectedDur,
-                mode: prefetched.hasFull ? 'full' : 'fallback',
-                fallbackUrl: track.previewUrl,
+                mode: 'full',
               });
           const fastOk = await this.playHtmlAudioStream(
             fastUrl,
@@ -2116,7 +2092,7 @@ class SonoraAudioEngine {
           this.prefetchedStreamMap.delete(cacheKey);
         }
 
-        // Synchronous full playback when prefetched/cached in foreground, or background audio fallback when hidden
+        // Synchronous full playback when prefetched/cached in foreground, or background full-audio when hidden
         const cachedIds = track.id.startsWith('yt_')
           ? [track.id.slice(3)].filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
           : (prefetched?.videoIds?.length ? prefetched.videoIds : this.fullTrackCache.get(cacheKey)) ?? [];
@@ -2130,10 +2106,9 @@ class SonoraAudioEngine {
                 title: track.title,
                 artist: track.artist,
                 durationSec: expectedDur,
-                mode: 'auto',
-                fallbackUrl: track.previewUrl,
+                mode: 'full',
               })
-            : track.previewUrl || '';
+            : '';
           if (this.startYouTubePlayback(cachedIds, this.ytPlayer, startSec, gen)) {
             return;
           }
@@ -2144,16 +2119,15 @@ class SonoraAudioEngine {
           document.hidden &&
           hasBackendServer()
         ) {
-          const instantAutoUrl = buildTrackStreamUrl({
+          const instantFullUrl = buildTrackStreamUrl({
             videoIds: cachedIds,
             title: track.title,
             artist: track.artist,
             durationSec: expectedDur,
-            mode: 'auto',
-            fallbackUrl: track.previewUrl,
+            mode: 'full',
           });
           const autoOk = await this.playHtmlAudioStream(
-            instantAutoUrl,
+            instantFullUrl,
             track,
             startSec,
             gen,
@@ -2161,12 +2135,10 @@ class SonoraAudioEngine {
           );
           if (autoOk) return;
           if (this.playGeneration !== gen || !this.isPlaying) return;
-          if (track.previewUrl) {
-            const pvOk = await this.playHtmlAudioStream(track.previewUrl, track, startSec, gen, cachedIds);
-            if (pvOk || this.playGeneration !== gen || !this.isPlaying) return;
-          }
           this.isPlaying = false;
-          this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
+          this.onErrorCb?.(
+            'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          );
           return;
         }
       }
@@ -2271,18 +2243,23 @@ class SonoraAudioEngine {
 
         let candidates: NativeAudioCandidate[] = [];
         if (winner === 'yt' && earlyYt.length > 0) {
-          candidates = mergeUnique([earlyYt, earlyAlt]);
+          const losslessIa = earlyAlt.filter((c) => c.format === 'flac' || c.format === 'm4a');
+          candidates = mergeUnique([losslessIa, earlyYt, earlyAlt]);
         } else if (winner === 'alt' && earlyAlt.length > 0) {
           const altProg = earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_'));
           const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
-          candidates = mergeUnique([earlyYt, altProg, altHls]);
+          const losslessIa = altProg.filter((c) => c.format === 'flac' || c.format === 'm4a');
+          candidates = mergeUnique([losslessIa, earlyYt, altProg, altHls]);
         } else {
           candidates = mergeUnique([earlyYt, earlyAlt]);
           if (candidates.length === 0) {
             candidates = await Promise.race([
-              Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => mergeUnique([y, a])),
+              Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => {
+                const losslessIa = a.filter((c) => c.format === 'flac' || c.format === 'm4a');
+                return mergeUnique([losslessIa, y, a]);
+              }),
               new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1200),
+                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1500),
               ),
             ]);
           }
@@ -2317,17 +2294,16 @@ class SonoraAudioEngine {
         }
 
         if (hasBackendServer()) {
-          const proxyAutoUrl = buildTrackStreamUrl({
+          const proxyFullUrl = buildTrackStreamUrl({
             videoIds,
             title: track.title,
             artist: track.artist,
             durationSec: expectedDur,
-            mode: 'auto',
-            fallbackUrl: track.previewUrl,
+            mode: 'full',
           });
           if (
             await this.playNativeAudioStream(
-              proxyAutoUrl,
+              proxyFullUrl,
               track,
               startSec,
               gen,
@@ -2340,20 +2316,12 @@ class SonoraAudioEngine {
           if (this.playGeneration !== gen || !this.isPlaying) return;
         }
 
-        const nativeFallbackUrl =
-          track.previewUrl || (await fetchFallbackAudioUrl(track.title, track.artist));
-        if (this.playGeneration !== gen || !this.isPlaying) return;
-        if (
-          nativeFallbackUrl &&
-          (await this.playNativeAudioStream(nativeFallbackUrl, track, startSec, gen, '', videoIds))
-        ) {
-          return;
-        }
-        if (this.playGeneration !== gen || !this.isPlaying) return;
-
+        // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
-        this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
+        this.onErrorCb?.(
+          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+        );
         return;
       } else {
         // Launch YouTube ID search, YouTube player init, and server full-stream lookup IN PARALLEL
@@ -2394,10 +2362,9 @@ class SonoraAudioEngine {
               title: track.title,
               artist: track.artist,
               durationSec: expectedDur,
-              mode: 'auto',
-              fallbackUrl: track.previewUrl,
+              mode: 'full',
             })
-          : track.previewUrl || '';
+          : '';
 
         if (isNativeApp()) {
           const candidates = await fetchFullTrackDirectAudioCandidates(
@@ -2460,27 +2427,7 @@ class SonoraAudioEngine {
             if (!isMobileAudioFirst) this.holdHtmlAudioSession();
           }
 
-          if ((document.hidden || isNativeApp()) && resolvedStatus.hasFallback) {
-            const fbUrl = buildTrackStreamUrl({
-              videoIds,
-              title: track.title,
-              artist: track.artist,
-              durationSec: expectedDur,
-              mode: 'fallback',
-              fallbackUrl: track.previewUrl,
-            });
-            const fbOk = await this.playHtmlAudioStream(fbUrl, track, startSec, gen, videoIds);
-            if (fbOk) return;
-            if (this.playGeneration !== gen || !this.isPlaying) return;
-          }
-        } else if (document.hidden || isNativeApp()) {
-          const directFallback = track.previewUrl || (await fetchFallbackAudioUrl(track.title, track.artist));
-          if (this.playGeneration !== gen || !this.isPlaying) return;
-          if (directFallback) {
-            const fbOk = await this.playHtmlAudioStream(directFallback, track, startSec, gen, videoIds);
-            if (fbOk) return;
-            if (this.playGeneration !== gen || !this.isPlaying) return;
-          }
+          // 30-second previews are completely disabled for real music tracks
         }
 
         if (document.hidden) {
@@ -2644,10 +2591,9 @@ class SonoraAudioEngine {
           title: track.title,
           artist: track.artist,
           durationSec: expectedDur,
-          mode: 'fallback',
-          fallbackUrl: track.previewUrl,
+          mode: 'full',
         })
-      : track.previewUrl || '';
+      : '';
     this.holdHtmlAudioSession();
     if (!this.startYouTubePlayback(ids, player, resumeSec, playGen)) {
       void this.playPreviewOrSynth(track, resumeSec, playGen);
@@ -2678,44 +2624,23 @@ class SonoraAudioEngine {
             return;
           }
         }
-        if (status.hasFull || status.hasFallback) {
-          const proxyFallbackUrl = buildTrackStreamUrl({
+        if (status.hasFull) {
+          const proxyFullUrl = buildTrackStreamUrl({
             videoIds: this.ytResumeCandidates,
             title: track.title,
             artist: track.artist,
             durationSec: expectedDur,
-            mode: status.hasFull ? 'full' : 'fallback',
-            fallbackUrl: track.previewUrl,
+            mode: 'full',
           });
           if (
             !skipNativePreview &&
             this.isAndroidNative() &&
-            (await this.playNativeAudioStream(proxyFallbackUrl, track, startSec, gen, 'Sonora/1.1'))
+            (await this.playNativeAudioStream(proxyFullUrl, track, startSec, gen, 'Sonora/1.1'))
           ) {
             return;
           }
           const ok = await this.playHtmlAudioStream(
-            proxyFallbackUrl,
-            track,
-            startSec,
-            gen,
-            this.ytResumeCandidates,
-          );
-          if (ok) return;
-        }
-      } else if (!track.previewUrl) {
-        const freshUrl = await fetchFallbackAudioUrl(track.title, track.artist);
-        if (this.playGeneration !== gen || !this.isPlaying) return;
-        if (freshUrl) {
-          if (
-            !skipNativePreview &&
-            this.isAndroidNative() &&
-            (await this.playNativeAudioStream(freshUrl, track, startSec, gen, ''))
-          ) {
-            return;
-          }
-          const ok = await this.playHtmlAudioStream(
-            freshUrl,
+            proxyFullUrl,
             track,
             startSec,
             gen,
@@ -2724,9 +2649,20 @@ class SonoraAudioEngine {
           if (ok) return;
         }
       }
+      // Never play 30s previewUrl or fetchFallbackAudioUrl for real music tracks
+      if (track.source !== 'catalog') {
+        if (this.playGeneration !== gen || !this.isPlaying) return;
+        this.usingPreviewStream = false;
+        this.isPlaying = false;
+        this.syncAndroidNativeMedia(false, track);
+        this.onErrorCb?.(
+          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+        );
+        return;
+      }
     }
 
-    if (track.previewUrl) {
+    if (track.previewUrl && (track.source === 'radio' || track.source === 'podcast' || track.source === 'catalog')) {
       let streamUrl = track.previewUrl;
       if (isNativeApp() && track.source === 'radio') {
         streamUrl = await resolvePlayableRadioUrlNative(streamUrl);
