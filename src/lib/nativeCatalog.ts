@@ -1657,7 +1657,7 @@ export async function resolveFullTrackNative(
     rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
   const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle;
   const normWantRaw = normalizeClassificationText(rawTitle);
-  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|mtv\s+unplugged|tiny\s+desk|bootleg|acustico|acustica|acoustic|sesion|sesiones|session|sessions|kexp|bbc\s+sessions?)\b/i.test(
     normWantRaw,
   );
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
@@ -1675,14 +1675,20 @@ export async function resolveFullTrackNative(
   const targetArtistNorm = normalizeMatchKey(primaryArtist);
 
   const LIVE_TITLE_RE =
-    /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|festival|unplugged|tiny\s+desk|bootleg|live\s+at|live\s+from|live\s+in|live\s+on|live\s+session|en\s+gira|gira\s+\d{4}|tour\s+\d{4}|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|bbc\s+session|kexp|soundcheck)\b/i;
+    /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|en\s+concert|concierto|en\s+concierto|in\s+concert|concert|festival|unplugged|mtv\s+unplugged|tiny\s+desk|npr|bootleg|soundboard|sbd|audience\s+recording|fancam|fan\s+cam|on\s+stage|recital|live\s+at|live\s+from|live\s+in|live\s+on|live\s+session|live\s+sessions|live\s+version|sesion|sesiones|session|sessions|acustico|acustica|acoustic|en\s+gira|world\s+tour|on\s+tour|(?:gira|tour)\s+(?:19|20)\d{2}|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|woodstock|wembley|madison\s+square|wizink|palau\s+sant\s+jordi|red\s+rocks|o2\s+arena|budokan|vina\s+del\s+mar|bbc\s+sessions?|kexp|soundcheck)\b/i;
+  const LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b/;
   const LIVE_CHANNEL_RE =
-    /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|concierto|festival)\b/i;
+    /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|live\s+at|concierto|festival|bootleg|soundboard)\b/i;
 
   const isLiveVideoCandidate = (titleText: string, channelText: string): boolean => {
     const nt = normalizeClassificationText(titleText || '');
     const nc = normalizeClassificationText(channelText || '');
-    return LIVE_TITLE_RE.test(nt) || LIVE_CHANNEL_RE.test(nc);
+    return (
+      LIVE_TITLE_RE.test(nt) ||
+      LIVE_CHANNEL_RE.test(nc) ||
+      LIVE_DATE_RE.test(titleText || '') ||
+      LIVE_DATE_RE.test(channelText || '')
+    );
   };
 
   interface CandidateVideo {
@@ -1916,8 +1922,7 @@ export async function resolveFullTrackNative(
     }
 
     const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 35);
-    const studioOnly = !wantLive ? allPassing.filter((c) => !c.isLive) : [];
-    const candidatePool = studioOnly.length > 0 ? studioOnly : allPassing;
+    const candidatePool = !wantLive ? allPassing.filter((c) => !c.isLive) : allPassing;
     const sorted = candidatePool.sort((a, b) => b.score - a.score).slice(0, 4);
 
     let finalList: string[];
@@ -2086,6 +2091,7 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'type beat',
   'acoustic',
   'acustico',
+  'acustica',
   'piano',
   'guitarra',
   'guitar',
@@ -2096,16 +2102,59 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'en directo',
   'ao vivo',
   'dal vivo',
+  'en concert',
   'concert',
   'concierto',
   'en concierto',
   'in concert',
   'festival',
   'gira',
+  'en gira',
+  'world tour',
+  'on tour',
   'unplugged',
+  'mtv unplugged',
   'tiny desk',
-  'bootleg',
+  'npr',
+  'kexp',
+  'bbc session',
+  'bbc sessions',
+  'session',
+  'sessions',
+  'sesion',
+  'sesiones',
+  'soundcheck',
+  'soundboard',
+  'sbd',
+  'audience recording',
+  'fancam',
+  'fan cam',
+  'on stage',
+  'recital',
+  'wacken',
+  'hellfest',
+  'glastonbury',
+  'coachella',
+  'lollapalooza',
+  'rock in rio',
+  'rock am ring',
+  'primavera sound',
+  'resurrection fest',
+  'azkena',
+  'vina rock',
+  'mad cool',
+  'download festival',
+  'woodstock',
+  'wembley',
+  'madison square',
+  'wizink',
+  'palau sant jordi',
+  'red rocks',
+  'o2 arena',
+  'budokan',
   'live session',
+  'live sessions',
+  'live version',
   'live at',
   'live in',
   'live from',
@@ -2154,12 +2203,27 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'version en',
 ];
 
+const NATIVE_LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b/;
+const NATIVE_LIVE_TOUR_YEAR_RE = /\b(?:gira|tour)\s+(?:19|20)\d{2}\b/i;
+
 function hasUnwantedNativeScVariant(wantTitle: string, candidateTitle: string): boolean {
   if (!/\s[x×]\s|\bvs\.?\b/i.test(wantTitle) && /\s[x×]\s|\bvs\.?\b/i.test(candidateTitle)) {
     return true;
   }
   const wantNorm = normalizeMatchKey(wantTitle);
   const candNorm = normalizeMatchKey(candidateTitle);
+  if (
+    !NATIVE_LIVE_DATE_RE.test(wantTitle) &&
+    NATIVE_LIVE_DATE_RE.test(candidateTitle)
+  ) {
+    return true;
+  }
+  if (
+    !NATIVE_LIVE_TOUR_YEAR_RE.test(wantNorm) &&
+    NATIVE_LIVE_TOUR_YEAR_RE.test(candNorm)
+  ) {
+    return true;
+  }
   for (const kw of NATIVE_SC_VARIANT_KEYWORDS) {
     const re = new RegExp(`\\b${kw}\\b`, 'i');
     if (re.test(candNorm) && !re.test(wantNorm)) {
@@ -2396,6 +2460,7 @@ async function resolveSoundCloudCandidatesNative(
       title?: string;
       duration?: number;
       policy?: string;
+      tag_list?: string;
       user?: { username?: string };
       publisher_metadata?: { artist?: string };
       media?: {
@@ -2422,6 +2487,15 @@ async function resolveSoundCloudCandidatesNative(
         if (!expectedDurationSec && durMs > 460000) continue;
         if (hasUnwantedNativeScVariant(title, item.title)) continue;
         if (!wantLiveSc && item.user?.username && hasUnwantedNativeScVariant(title, item.user.username)) {
+          continue;
+        }
+        if (
+          !wantLiveSc &&
+          item.tag_list &&
+          /\b(live|directo|en\s+directo|en\s+vivo|concert|concierto|bootleg|unplugged|soundboard|fancam)\b/i.test(
+            normalizeClassificationText(item.tag_list),
+          )
+        ) {
           continue;
         }
         const titleMatch = matchesNativeSoundCloudTitle(
@@ -2791,7 +2865,7 @@ async function resolveInternetArchiveCandidatesNative(
       const safeTitle = cleanTitle.replace(/["'()\\]/g, ' ').trim();
       const safeArtist = primaryArtist.replace(/["'()\\]/g, ' ').trim();
       const excl =
-        '-collection:librivoxaudio -collection:podcasts -collection:spokenword -collection:audio_bookspoetry -collection:radioprograms -collection:oldtimeradio -collection:newsandpublicaffairs -collection:audio_religion';
+        '-collection:librivoxaudio -collection:podcasts -collection:spokenword -collection:audio_bookspoetry -collection:radioprograms -collection:oldtimeradio -collection:newsandpublicaffairs -collection:audio_religion -collection:etree -collection:Live_Music -collection:audio_tech -collection:music_live -collection:78rpm -collection:GeorgeBlood';
       const queryExpr = safeArtist
         ? `mediatype:audio AND ("${safeTitle}") AND ("${safeArtist}") ${excl}`
         : `mediatype:audio AND ("${safeTitle}") ${excl}`;
@@ -2827,7 +2901,15 @@ async function resolveInternetArchiveCandidatesNative(
           const colStr = Array.isArray(doc.collection) ? doc.collection.join(' ') : doc.collection || '';
           const metaBlob = `${doc.title || ''} ${creatorStr} ${subjStr} ${colStr}`;
           if (IA_JUNK_REGEX.test(metaBlob)) return false;
-          if (!wantLiveIa && hasUnwantedNativeFullVariant(title, doc.title || '')) return false;
+          if (!wantLiveIa && /\b(etree|live\s*music\s*archive|live_music|music_live)\b/i.test(colStr)) {
+            return false;
+          }
+          if (
+            !wantLiveIa &&
+            hasUnwantedNativeFullVariant(title, `${doc.title || ''} ${subjStr} ${colStr}`)
+          ) {
+            return false;
+          }
           if (wantArtistNorm) {
             const hayNorm = normalizeMatchKey(`${doc.title || ''} ${creatorStr}`);
             if (!hayNorm.includes(wantArtistNorm) && !(creatorStr && artistNamesMatch(creatorStr, primaryArtist))) {
@@ -2848,7 +2930,13 @@ async function resolveInternetArchiveCandidatesNative(
       const metadataResults = await Promise.all(
         filteredIds.map(async (id) => {
           const meta = await fetchJsonSafe<{
-            metadata?: { title?: string; creator?: string | string[]; mediatype?: string };
+            metadata?: {
+              title?: string;
+              creator?: string | string[];
+              subject?: string | string[];
+              collection?: string | string[];
+              mediatype?: string;
+            };
             files?: Array<{
               name?: string;
               title?: string;
@@ -2870,7 +2958,22 @@ async function resolveInternetArchiveCandidatesNative(
         const itemCreator = Array.isArray(meta.metadata?.creator)
           ? meta.metadata.creator.join(' ')
           : meta.metadata?.creator || '';
-        if (IA_JUNK_REGEX.test(`${itemTitle} ${itemCreator}`)) continue;
+        const itemSubj = Array.isArray(meta.metadata?.subject)
+          ? meta.metadata.subject.join(' ')
+          : meta.metadata?.subject || '';
+        const itemCol = Array.isArray(meta.metadata?.collection)
+          ? meta.metadata.collection.join(' ')
+          : meta.metadata?.collection || '';
+        if (IA_JUNK_REGEX.test(`${itemTitle} ${itemCreator} ${itemSubj} ${itemCol}`)) continue;
+        if (!wantLiveIa && /\b(etree|live\s*music\s*archive|live_music|music_live)\b/i.test(itemCol)) {
+          continue;
+        }
+        if (
+          !wantLiveIa &&
+          hasUnwantedNativeFullVariant(title, `${itemTitle} ${itemSubj} ${itemCol}`)
+        ) {
+          continue;
+        }
 
         for (const f of meta.files) {
           if (!f.name || f.name.startsWith('__') || f.name.includes('_spectrogram')) continue;
@@ -2880,8 +2983,15 @@ async function resolveInternetArchiveCandidatesNative(
           const rawExt = extMatch[1];
 
           const fileTitle = (f.title || f.name.split('/').pop()?.replace(/\.[^.]+$/, '') || '').replace(/[_-]+/g, ' ');
+          const filePathNorm = f.name.replace(/[_/.-]+/g, ' ');
           if (IA_FILE_BAD_REGEX.test(fileTitle) && !IA_FILE_BAD_REGEX.test(title)) continue;
-          if (!wantLiveIa && hasUnwantedNativeFullVariant(title, fileTitle)) continue;
+          if (
+            !wantLiveIa &&
+            (hasUnwantedNativeFullVariant(title, fileTitle) ||
+              hasUnwantedNativeFullVariant(title, filePathNorm))
+          ) {
+            continue;
+          }
 
           const titleMatch = matchesNativeSoundCloudTitle(
             cleanTitle,
@@ -3047,43 +3157,25 @@ export async function resolveAltDirectAudioCandidatesNative(
   forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
-  const iaPromise = resolveInternetArchiveCandidatesNative(
-    title,
-    artist || '',
-    durationSec,
-    forceRefresh,
-  );
   const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh);
   const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh);
 
-  let iaResult: NativeAudioCandidate[] = [];
   let scResult: NativeAudioCandidate[] = [];
   let audResult: NativeAudioCandidate[] = [];
 
-  const first = await new Promise<'ia' | 'sc' | 'aud' | 'done'>((resolve) => {
-    let iaDone = false;
+  // Return IMMEDIATELY as soon as either fast source (Audius or SoundCloud) finds a studio match — 0ms IA stall!
+  const first = await new Promise<'sc' | 'aud' | 'done'>((resolve) => {
     let scDone = false;
     let audDone = false;
     let settled = false;
-    const checkDone = () => {
-      if (iaDone && scDone && audDone) finish('done');
-    };
-    const finish = (kind: 'ia' | 'sc' | 'aud' | 'done') => {
+    const finish = (kind: 'sc' | 'aud' | 'done') => {
       if (settled) return;
       settled = true;
       resolve(kind);
     };
-    void iaPromise
-      .then((res) => {
-        iaDone = true;
-        iaResult = res;
-        if (res.length > 0) finish('ia');
-        else checkDone();
-      })
-      .catch(() => {
-        iaDone = true;
-        checkDone();
-      });
+    const checkDone = () => {
+      if (scDone && audDone) finish('done');
+    };
     void scPromise
       .then((res) => {
         scDone = true;
@@ -3108,31 +3200,18 @@ export async function resolveAltDirectAudioCandidatesNative(
       });
   });
 
-  if (first === 'done') return [];
+  if (first !== 'done') {
+    return sortCandidatesByQuality([...audResult, ...scResult]);
+  }
 
-  // Brief grace window so higher-quality FLAC/M4A/MP3 from Internet Archive or Audius can join fast hits
-  const [iaQuick, audQuick, scQuick] = await Promise.all([
-    first === 'ia'
-      ? Promise.resolve(iaResult)
-      : Promise.race([
-          iaPromise,
-          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(iaResult), 240)),
-        ]),
-    first === 'aud'
-      ? Promise.resolve(audResult)
-      : Promise.race([
-          audPromise,
-          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(audResult), 120)),
-        ]),
-    first === 'sc'
-      ? Promise.resolve(scResult)
-      : Promise.race([
-          scPromise,
-          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(scResult), 180)),
-        ]),
-  ]);
-
-  return sortCandidatesByQuality([...iaQuick, ...audQuick, ...scQuick]);
+  // Only fall back to slower Internet Archive if both Audius & SoundCloud returned empty
+  const iaCandidates = await resolveInternetArchiveCandidatesNative(
+    title,
+    artist || '',
+    durationSec,
+    forceRefresh,
+  );
+  return sortCandidatesByQuality(iaCandidates);
 }
 
 export async function resolveNativeDirectAudioCandidates(
@@ -3264,10 +3343,7 @@ export async function resolveNativeDirectAudioCandidates(
     }
   };
 
-  // Start Internet Archive, SoundCloud & Audius lookups in parallel immediately
-  const iaPromise = title
-    ? resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, forceRefresh)
-    : Promise.resolve<NativeAudioCandidate[]>([]);
+  // Only start fast SoundCloud & Audius lookups in parallel; Internet Archive runs strictly as fallback (or for downloads)
   const scPromise = title
     ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh)
     : Promise.resolve<NativeAudioCandidate[]>([]);
@@ -3288,7 +3364,7 @@ export async function resolveNativeDirectAudioCandidates(
       const { visitorData } = await Promise.race([
         visitorCtxPromise,
         new Promise<{ visitorData: string; apiKey: string }>((resolve) =>
-          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 700),
+          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 600),
         ),
       ]);
       const primaryResults = await Promise.all(
@@ -3315,35 +3391,63 @@ export async function resolveNativeDirectAudioCandidates(
   }
 
   if (ytCollected.length > 0) {
-    // Keep startup snappy: brief 80ms window for already-running Internet Archive/Audius/SoundCloud backups
-    const [iaQuick, scQuick, audQuick] = await Promise.all([
-      Promise.race([
-        iaPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 80)),
-      ]),
-      Promise.race([
-        scPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
-      ]),
-      Promise.race([
-        audPromise,
-        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
-      ]),
-    ]);
-    // Prefer lossless FLAC/M4A from Internet Archive ahead of YT when matched identically
-    const losslessIa = iaQuick.filter((c) => c.format === 'flac' || c.format === 'm4a');
-    pushUnique(losslessIa);
+    // Return official studio YouTube audio IMMEDIATELY (0ms wait on IA/SC/Audius)
     pushUnique(ytCollected);
-    pushUnique(sortCandidatesByQuality([...iaQuick, ...audQuick, ...scQuick]));
     return collected;
   }
 
-  const [iaCandidates, scCandidates, audCandidates] = await Promise.all([
-    iaPromise,
-    scPromise,
-    audPromise,
-  ]);
-  pushUnique(sortCandidatesByQuality([...iaCandidates, ...audCandidates, ...scCandidates]));
+  let scFast: NativeAudioCandidate[] = [];
+  let audFast: NativeAudioCandidate[] = [];
+  const fastAlt = await new Promise<'sc' | 'aud' | 'done'>((resolve) => {
+    let scDone = false;
+    let audDone = false;
+    let settled = false;
+    const finish = (kind: 'sc' | 'aud' | 'done') => {
+      if (settled) return;
+      settled = true;
+      resolve(kind);
+    };
+    const checkDone = () => {
+      if (scDone && audDone) finish('done');
+    };
+    void scPromise
+      .then((res) => {
+        scDone = true;
+        scFast = res;
+        if (res.length > 0) finish('sc');
+        else checkDone();
+      })
+      .catch(() => {
+        scDone = true;
+        checkDone();
+      });
+    void audPromise
+      .then((res) => {
+        audDone = true;
+        audFast = res;
+        if (res.length > 0) finish('aud');
+        else checkDone();
+      })
+      .catch(() => {
+        audDone = true;
+        checkDone();
+      });
+  });
+
+  if (fastAlt !== 'done') {
+    pushUnique(sortCandidatesByQuality([...audFast, ...scFast]));
+    return collected;
+  }
+
+  if (title) {
+    const iaCandidates = await resolveInternetArchiveCandidatesNative(
+      title,
+      artist || '',
+      durationSec,
+      forceRefresh,
+    );
+    pushUnique(sortCandidatesByQuality(iaCandidates));
+  }
 
   return collected;
 }
