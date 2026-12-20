@@ -2225,7 +2225,7 @@ class SonoraAudioEngine {
             window.clearTimeout(hardTimeout);
             resolve(kind);
           };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 2600);
+          const hardTimeout = window.setTimeout(() => done('timeout'), 1400);
           void ytCandidatesPromise
             .then((cands) => {
               earlyYt = cands;
@@ -2243,25 +2243,54 @@ class SonoraAudioEngine {
 
         let candidates: NativeAudioCandidate[] = [];
         if (winner === 'yt' && earlyYt.length > 0) {
-          const losslessIa = earlyAlt.filter((c) => c.format === 'flac' || c.format === 'm4a');
-          candidates = mergeUnique([losslessIa, earlyYt, earlyAlt]);
+          candidates = mergeUnique([earlyYt, earlyAlt]);
         } else if (winner === 'alt' && earlyAlt.length > 0) {
           const altProg = earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_'));
           const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
-          const losslessIa = altProg.filter((c) => c.format === 'flac' || c.format === 'm4a');
-          candidates = mergeUnique([losslessIa, earlyYt, altProg, altHls]);
+          candidates = mergeUnique([altProg, earlyYt, altHls]);
         } else {
           candidates = mergeUnique([earlyYt, earlyAlt]);
           if (candidates.length === 0) {
-            candidates = await Promise.race([
-              Promise.all([ytCandidatesPromise, directAltPromise]).then(([y, a]) => {
-                const losslessIa = a.filter((c) => c.format === 'flac' || c.format === 'm4a');
-                return mergeUnique([losslessIa, y, a]);
-              }),
-              new Promise<NativeAudioCandidate[]>((resolve) =>
-                window.setTimeout(() => resolve(mergeUnique([earlyYt, earlyAlt])), 1500),
-              ),
-            ]);
+            candidates = await new Promise<NativeAudioCandidate[]>((resolve) => {
+              let settled = false;
+              let ytDone = false;
+              let altDone = false;
+              const finish = (list: NativeAudioCandidate[]) => {
+                if (settled) return;
+                settled = true;
+                window.clearTimeout(secTimer);
+                resolve(list);
+              };
+              const secTimer = window.setTimeout(
+                () => finish(mergeUnique([earlyYt, earlyAlt])),
+                900,
+              );
+              const checkAll = () => {
+                if (ytDone && altDone) finish(mergeUnique([earlyYt, earlyAlt]));
+              };
+              void ytCandidatesPromise
+                .then((y) => {
+                  ytDone = true;
+                  earlyYt = y;
+                  if (y.length > 0) finish(mergeUnique([y, earlyAlt]));
+                  else checkAll();
+                })
+                .catch(() => {
+                  ytDone = true;
+                  checkAll();
+                });
+              void directAltPromise
+                .then((a) => {
+                  altDone = true;
+                  earlyAlt = a;
+                  if (a.length > 0) finish(mergeUnique([earlyYt, a]));
+                  else checkAll();
+                })
+                .catch(() => {
+                  altDone = true;
+                  checkAll();
+                });
+            });
           }
         }
         if (this.playGeneration !== gen || !this.isPlaying) return;
