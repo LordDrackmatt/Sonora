@@ -219,7 +219,7 @@ async function fetchPublicProfilePlaylists(username: string): Promise<string[]> 
           if (item?.id && /^[a-zA-Z0-9]{10,40}$/.test(item.id) && item.public !== false) {
             ids.add(item.id);
           }
-          if (ids.size >= 12) break;
+          if (ids.size >= 50) break;
         }
         if (ids.size > 0) return Array.from(ids);
       }
@@ -248,7 +248,7 @@ async function fetchPublicProfilePlaylists(username: string): Promise<string[]> 
     for (const m of matches) {
       const id = m[1] || m[2];
       if (id) ids.add(id);
-      if (ids.size >= 12) break;
+      if (ids.size >= 50) break;
     }
     return Array.from(ids);
   } catch {
@@ -2393,19 +2393,27 @@ app.post('/api/import/spotify', async (req, res) => {
 
   try {
     const importedPlaylists: NormalizedPlaylist[] = [];
-    for (const id of Array.from(playlistIds).slice(0, 12)) {
-      const pl = await fetchPublicEmbedPlaylist(id);
-      if (pl) importedPlaylists.push(pl);
+    const plIdList = Array.from(playlistIds).slice(0, 50);
+    for (let i = 0; i < plIdList.length; i += 6) {
+      const batch = await Promise.all(plIdList.slice(i, i + 6).map((id) => fetchPublicEmbedPlaylist(id)));
+      for (const pl of batch) {
+        if (pl) importedPlaylists.push(pl);
+      }
     }
 
     const followedArtists: string[] = [];
     const seenArtists = new Set<string>();
-    for (const aid of Array.from(artistIds).slice(0, 20)) {
-      const artistData = await fetchSpotifyEmbedArtist(aid);
-      const name = artistData?.artist?.name?.trim();
-      if (name && !seenArtists.has(name.toLowerCase())) {
-        seenArtists.add(name.toLowerCase());
-        followedArtists.push(name);
+    const artistIdList = Array.from(artistIds).slice(0, 150);
+    for (let i = 0; i < artistIdList.length; i += 8) {
+      const batch = await Promise.all(
+        artistIdList.slice(i, i + 8).map((aid) => fetchSpotifyEmbedArtist(aid)),
+      );
+      for (const artistData of batch) {
+        const name = artistData?.artist?.name?.trim();
+        if (name && !seenArtists.has(name.toLowerCase())) {
+          seenArtists.add(name.toLowerCase());
+          followedArtists.push(name);
+        }
       }
     }
 
@@ -2417,7 +2425,7 @@ app.post('/api/import/spotify', async (req, res) => {
     }
 
     const warning = username
-      ? 'Spotify restringe el acceso público a tu lista privada de «Siguiendo» sin autorización oficial. Se importaron tus listas públicas; puedes añadir los artistas principales de tus listas con la casilla inferior, pegar enlaces de artista o subir Follow.json / YourLibrary.json.'
+      ? 'Spotify restringe el acceso público a tu lista privada de «Siguiendo» sin autorización oficial. Se importaron únicamente tus listas públicas (sin añadir artistas de las listas ni escuchados). Para importar exactamente a los artistas que sigues, pega sus enlaces de artista o sube Follow.json / YourLibrary.json.'
       : undefined;
 
     res.json({
