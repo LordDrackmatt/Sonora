@@ -55,8 +55,10 @@ import {
   fetchPlaylistCatalog,
   fetchPodcastDetail,
   fetchRecommendedStyles,
+  getDownloadTrackUrl,
   hasBackendServer,
   isNativeApp,
+  resolveBestDownloadableAudio,
   resolveRadioStreamUrl,
   searchCatalog,
   searchPodcastsFallback,
@@ -1494,15 +1496,96 @@ export default function App() {
     [playlists, showToast, fbUser, tracksById, favoriteSet],
   );
 
+  const handleDownloadTrack = useCallback(
+    async (track: Track) => {
+      if (!track?.title || track.source === 'radio' || track.source === 'podcast') return;
+      const durationSec = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+      showToast(`Buscando audio completo de máxima calidad para «${track.title}»...`);
+      try {
+        if (hasBackendServer()) {
+          const url = getDownloadTrackUrl({
+            title: track.title,
+            artist: track.artist,
+            durationSec,
+          });
+          const resp = await fetch(url);
+          if (!resp.ok) {
+            let errMsg =
+              'No se encontró una versión completa descargable (vistas previas de 30s desactivadas).';
+            try {
+              const errJson = (await resp.json()) as { error?: string };
+              if (errJson.error) errMsg = errJson.error;
+            } catch {
+              // Use default message
+            }
+            showToast(errMsg);
+            return;
+          }
+          const sourceLabel = resp.headers.get('X-Sonora-Source') || 'fuente abierta';
+          const formatLabel = (resp.headers.get('X-Sonora-Format') || 'mp3').toUpperCase();
+          const disp = resp.headers.get('Content-Disposition') || '';
+          const fnMatch = disp.match(/filename="([^"]+)"/i);
+          const safeName =
+            fnMatch?.[1] ||
+            `${track.artist ? `${track.artist} - ` : ''}${track.title}`.replace(
+              /[<>:"/\\|?*]/g,
+              '_',
+            ) + `.${formatLabel.toLowerCase()}`;
+
+          const blob = await resp.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = safeName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+          showToast(`Descarga lista (${formatLabel} · ${sourceLabel})`);
+          return;
+        }
+
+        const best = await resolveBestDownloadableAudio(track.title, track.artist, durationSec);
+        if (!best?.url) {
+          showToast(
+            'No se encontró una versión completa descargable (vistas previas de 30s desactivadas).',
+          );
+          return;
+        }
+        const safeExt = best.ext || 'mp3';
+        const safeName =
+          `${track.artist ? `${track.artist} - ` : ''}${track.title}`.replace(
+            /[<>:"/\\|?*]/g,
+            '_',
+          ) + `.${safeExt}`;
+        const a = document.createElement('a');
+        a.href = best.url;
+        a.download = safeName;
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showToast(
+          `Descargando audio completo (${(best.format || 'MP3').toUpperCase()} · ${best.source || 'abierta'})`,
+        );
+      } catch {
+        showToast('No se pudo descargar el archivo de audio.');
+      }
+    },
+    [showToast],
+  );
+
   const handleImportComplete = useCallback(
     async ({
       playlists: importedPlaylists,
       likedTracks,
       allTracks,
+      followedArtists: importedArtists = [],
     }: {
       playlists: Playlist[];
       likedTracks: Track[];
       allTracks: Track[];
+      followedArtists?: string[];
     }) => {
       setTracksById((prev) => {
         const next = { ...prev };
@@ -1532,6 +1615,22 @@ export default function App() {
         setFavoriteIds((prev) => Array.from(new Set([...likedIds, ...prev])));
       }
 
+      const cleanImportedArtists = Array.from(
+        new Set(importedArtists.map((a) => a.trim()).filter(Boolean)),
+      );
+      if (cleanImportedArtists.length > 0) {
+        setFollowedArtistsList((prev) => {
+          const seen = new Set(prev.map((a) => a.toLowerCase()));
+          const added = cleanImportedArtists.filter((a) => {
+            const k = a.toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          return [...added, ...prev];
+        });
+      }
+
       if (fbUser) {
         const likedSet = new Set(likedTracks.map((t) => t.id));
         for (const pl of normalizedPlaylists) {
@@ -1546,8 +1645,12 @@ export default function App() {
         }
       }
 
+      const summaryParts: string[] = [];
+      if (normalizedPlaylists.length > 0) summaryParts.push(`${normalizedPlaylists.length} listas`);
+      if (likedTracks.length > 0) summaryParts.push(`${likedTracks.length} favoritos`);
+      if (cleanImportedArtists.length > 0) summaryParts.push(`${cleanImportedArtists.length} artistas`);
       showToast(
-        `Biblioteca actualizada: ${normalizedPlaylists.length} listas y ${likedTracks.length} favoritos añadidos.`,
+        `Biblioteca actualizada: ${summaryParts.join(', ') || 'sin cambios'} añadidos.`,
       );
     },
     [fbUser, favoriteSet, showToast],
@@ -3695,6 +3798,7 @@ export default function App() {
                           onAddToPlaylist={handleAddToPlaylist}
                           onOpenArtist={(name) => void openArtist(name)}
                           onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
+                          onDownloadTrack={(t) => void handleDownloadTrack(t)}
                           showAlbumColumn={false}
                         />
                       </div>
@@ -3799,6 +3903,7 @@ export default function App() {
                         onAddToPlaylist={handleAddToPlaylist}
                         onOpenArtist={(name) => void openArtist(name)}
                         onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
+                        onDownloadTrack={(t) => void handleDownloadTrack(t)}
                       />
                     </section>
                   )}
@@ -3882,6 +3987,7 @@ export default function App() {
                   onAddToPlaylist={handleAddToPlaylist}
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
+                  onDownloadTrack={(t) => void handleDownloadTrack(t)}
                   emptyMessage="Aún no tienes canciones guardadas. Pulsa + en cualquier canción o importa tus favoritos."
                 />
               </div>
@@ -4030,6 +4136,7 @@ export default function App() {
                   }
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
+                  onDownloadTrack={(t) => void handleDownloadTrack(t)}
                   emptyMessage="Esta playlist está vacía."
                 />
               </div>
@@ -4158,6 +4265,7 @@ export default function App() {
                           onOpenAlbum={(name, artistHint, aid) =>
                             void openAlbum(name, artistHint || artistName, aid)
                           }
+                          onDownloadTrack={(t) => void handleDownloadTrack(t)}
                         />
                         {artistTracks.length > 5 && (
                           <button
@@ -4422,6 +4530,7 @@ export default function App() {
                         onOpenAlbum={(name, artistHint, aid) =>
                           void openAlbum(name, artistHint || album?.artist, aid || currentView.albumId)
                         }
+                        onDownloadTrack={(t) => void handleDownloadTrack(t)}
                       />
 
                       {(formattedReleaseDate || dynAlbum?.label || dynAlbum?.copyright) && (
@@ -5250,6 +5359,7 @@ export default function App() {
           onToggleShuffle={handleToggleShuffle}
           onCycleRepeat={handleCycleRepeat}
           onToggleFavorite={() => handleToggleFavorite(currentTrack)}
+          onDownloadTrack={(t) => void handleDownloadTrack(t)}
         />
       )}
 
