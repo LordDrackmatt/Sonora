@@ -15,6 +15,7 @@ interface SpotifyImporterProps {
     playlists: Playlist[];
     likedTracks: Track[];
     allTracks: Track[];
+    followedArtists?: string[];
   }) => Promise<void>;
 }
 
@@ -162,6 +163,7 @@ function parseManualOrCsvTracks(rawText: string): Track[] {
 export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
   const [linkInput, setLinkInput] = useState('');
   const [markImportedAsFavorites, setMarkImportedAsFavorites] = useState(false);
+  const [followPlaylistArtists, setFollowPlaylistArtists] = useState(true);
   const [importingLinks, setImportingLinks] = useState(false);
 
   const [manualText, setManualText] = useState('');
@@ -170,22 +172,40 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
   const [importingManual, setImportingManual] = useState(false);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [warningMessage, setWarningMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const extractTopArtistsFromTracks = (tracks: Track[], maxCount = 20): string[] => {
+    const counts = new Map<string, { name: string; count: number }>();
+    for (const tr of tracks) {
+      const primary = tr.artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
+      if (!primary || primary.toLowerCase() === 'artista de spotify' || primary.length < 2) continue;
+      const key = primary.toLowerCase();
+      const prev = counts.get(key);
+      if (prev) prev.count += 1;
+      else counts.set(key, { name: primary, count: 1 });
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, maxCount)
+      .map((x) => x.name);
+  };
 
   const handleImportLinks = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!linkInput.trim()) return;
     setErrorMessage(null);
+    setWarningMessage(null);
     setStatusMessage(null);
     setImportingLinks(true);
 
     try {
       const data = await importSpotifyPlaylists(linkInput.trim());
-      if (data.error || !data.playlists?.length) {
-        throw new Error(data.error || 'No se pudieron importar las listas.');
+      if (data.error || (!data.playlists?.length && !data.followedArtists?.length)) {
+        throw new Error(data.error || 'No se pudo importar contenido desde ese enlace.');
       }
 
-      const rawPlaylists = data.playlists;
+      const rawPlaylists = data.playlists ?? [];
       const allTracks = rawPlaylists.flatMap((p) => p.tracks);
       const playlists: Playlist[] = rawPlaylists.map((pl) => ({
         id: pl.id,
@@ -199,17 +219,35 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
         createdAtMs: Date.now(),
       }));
 
+      const directArtists = data.followedArtists ?? [];
+      const inferredArtists = followPlaylistArtists ? extractTopArtistsFromTracks(allTracks, 20) : [];
+      const mergedArtistsMap = new Map<string, string>();
+      for (const name of [...directArtists, ...inferredArtists]) {
+        const clean = name.trim();
+        if (clean && !mergedArtistsMap.has(clean.toLowerCase())) {
+          mergedArtistsMap.set(clean.toLowerCase(), clean);
+        }
+      }
+      const followedArtists = Array.from(mergedArtistsMap.values());
+
       await onImportComplete({
         playlists,
         likedTracks: markImportedAsFavorites ? allTracks : [],
         allTracks,
+        followedArtists,
       });
 
+      const parts: string[] = [];
+      if (playlists.length > 0) parts.push(`${playlists.length} listas (${allTracks.length} canciones)`);
+      if (followedArtists.length > 0) parts.push(`${followedArtists.length} artistas seguidos`);
       setStatusMessage(
-        `Importadas ${playlists.length} listas con ${allTracks.length} canciones${
-          markImportedAsFavorites ? ' (añadidas también a Tus Me Gusta)' : ''
+        `Importado: ${parts.join(' y ')}${
+          markImportedAsFavorites && allTracks.length > 0 ? ' (añadidas también a Tus Me Gusta)' : ''
         }.`,
       );
+      if (data.warning) {
+        setWarningMessage(data.warning);
+      }
       setLinkInput('');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Error al importar desde el enlace.');
@@ -265,10 +303,43 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setManualText(reader.result);
+    reader.onload = async () => {
+      if (typeof reader.result !== 'string') return;
+      const raw = reader.result.trim();
+      if (file.name.toLowerCase().endsWith('.json') || raw.startsWith('{') || raw.startsWith('[')) {
+        try {
+          const parsedJson = JSON.parse(raw) as unknown;
+          const artists = new Set<string>();
+          if (parsedJson && typeof parsedJson === 'object') {
+            const obj = parsedJson as {
+              artists?: Array<{ name?: string } | string>;
+              artist?: Array<{ name?: string } | string>;
+              followedArtists?: string[];
+              following?: string[];
+            };
+            const list = obj.artists ?? obj.artist ?? obj.followedArtists ?? obj.following ?? [];
+            for (const item of Array.isArray(list) ? list : []) {
+              const name = typeof item === 'string' ? item : item?.name;
+              if (name && name.trim().length > 1) artists.add(name.trim());
+            }
+          }
+          if (artists.size > 0) {
+            const arr = Array.from(artists);
+            await onImportComplete({
+              playlists: [],
+              likedTracks: [],
+              allTracks: [],
+              followedArtists: arr,
+            });
+            setErrorMessage(null);
+            setStatusMessage(`Se añadieron ${arr.length} artistas seguidos desde ${file.name}.`);
+            return;
+          }
+        } catch {
+          // Fall through to text/CSV area
+        }
       }
+      setManualText(reader.result);
     };
     reader.readAsText(file);
   };
@@ -291,6 +362,12 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
         </div>
       )}
 
+      {warningMessage && (
+        <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-700/60 text-amber-200 text-xs leading-relaxed">
+          {warningMessage}
+        </div>
+      )}
+
       {errorMessage && (
         <div
           role="alert"
@@ -301,43 +378,55 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
-        {/* Card 1: Direct Spotify Playlist Links */}
+        {/* Card 1: Direct Spotify Profile / Playlist / Artist Links */}
         <section className="bg-[#141419] border border-zinc-800/90 rounded-xl p-6 flex flex-col justify-between gap-5">
           <form onSubmit={handleImportLinks} className="space-y-4">
             <div className="flex items-center gap-2.5">
               <Link2 className="w-5 h-5 text-[#1db954]" />
               <h2 className="text-base font-semibold text-white">
-                Desde enlaces de tus playlists
+                Desde tu perfil, listas o artistas
               </h2>
             </div>
 
             <p className="text-xs text-zinc-400 leading-relaxed">
-              En tu app de Spotify abre cualquier playlist → <strong className="text-zinc-200">Compartir → Copiar enlace</strong> y pégalo abajo. Puedes pegar varios enlaces (uno por línea).
+              Pega el enlace de tu <strong className="text-zinc-200">perfil de Spotify</strong>, tus <strong className="text-zinc-200">playlists</strong> o los <strong className="text-zinc-200">artistas</strong> que sigues (uno por línea).
             </p>
 
             <div>
               <label htmlFor="spotify-links" className="block text-xs font-medium text-zinc-300 mb-1.5">
-                Enlaces de playlists o usuario público
+                Perfil, playlists o artistas de Spotify
               </label>
               <textarea
                 id="spotify-links"
                 rows={4}
                 value={linkInput}
                 onChange={(e) => setLinkInput(e.target.value)}
-                placeholder={'https://open.spotify.com/playlist/...\nhttps://open.spotify.com/playlist/...'}
+                placeholder={'https://open.spotify.com/user/...\nhttps://open.spotify.com/playlist/...\nhttps://open.spotify.com/artist/...'}
                 className="w-full px-3.5 py-2.5 text-sm bg-zinc-900 border border-zinc-700 rounded-lg text-white placeholder-zinc-500 focus:outline-none focus:border-[#1db954] resize-none"
               />
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={markImportedAsFavorites}
-                onChange={(e) => setMarkImportedAsFavorites(e.target.checked)}
-                className="rounded accent-[#1db954] w-4 h-4"
-              />
-              <span>Guardar también estas canciones en Tus Me Gusta (Favoritos)</span>
-            </label>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={followPlaylistArtists}
+                  onChange={(e) => setFollowPlaylistArtists(e.target.checked)}
+                  className="rounded accent-[#1db954] w-4 h-4"
+                />
+                <span>Seguir también a los artistas principales de estas listas</span>
+              </label>
+
+              <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={markImportedAsFavorites}
+                  onChange={(e) => setMarkImportedAsFavorites(e.target.checked)}
+                  className="rounded accent-[#1db954] w-4 h-4"
+                />
+                <span>Guardar también estas canciones en Tus Me Gusta (Favoritos)</span>
+              </label>
+            </div>
 
             <button
               type="submit"
@@ -345,28 +434,28 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
               className="w-full py-2.5 px-4 bg-[#1db954] hover:bg-[#1ed760] disabled:opacity-50 text-black font-semibold text-sm rounded-lg flex items-center justify-center gap-2 transition-colors"
             >
               <Download className="w-4 h-4" />
-              {importingLinks ? 'Importando playlists...' : 'Importar playlists'}
+              {importingLinks ? 'Importando desde Spotify...' : 'Importar perfil y listas'}
             </button>
           </form>
         </section>
 
-        {/* Card 2: Favorites & CSV / Text Importer */}
+        {/* Card 2: Favorites & CSV / JSON / Text Importer */}
         <section className="bg-[#141419] border border-zinc-800/90 rounded-xl p-6 flex flex-col justify-between gap-5">
           <form onSubmit={handleImportManual} className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <Heart className="w-5 h-5 text-[#1db954]" />
                 <h2 className="text-base font-semibold text-white">
-                  Favoritos o archivo CSV
+                  Favoritos, CSV o Follow.json
                 </h2>
               </div>
 
               <label className="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-md cursor-pointer flex items-center gap-1.5 transition-colors">
                 <Upload className="w-3.5 h-3.5" />
-                <span>Subir CSV</span>
+                <span>Subir archivo</span>
                 <input
                   type="file"
-                  accept=".csv,.txt"
+                  accept=".csv,.txt,.json"
                   onChange={handleCsvFileUpload}
                   className="hidden"
                 />

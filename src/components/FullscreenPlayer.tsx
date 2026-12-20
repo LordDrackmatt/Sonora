@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Download,
   Mic2,
   Minimize2,
   Pause,
@@ -46,6 +47,7 @@ interface FullscreenPlayerProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleFavorite: () => void;
+  onDownloadTrack?: (track: Track) => void;
 }
 
 export function FullscreenPlayer({
@@ -71,6 +73,7 @@ export function FullscreenPlayer({
   onToggleShuffle,
   onCycleRepeat,
   onToggleFavorite,
+  onDownloadTrack,
 }: FullscreenPlayerProps) {
   const [mobileShowLyrics, setMobileShowLyrics] = useState(false);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
@@ -156,17 +159,30 @@ export function FullscreenPlayer({
               <h1 className="text-2xl md:text-3xl font-bold text-white truncate">{track.title}</h1>
               <p className="text-base text-zinc-300 truncate">{track.artist}</p>
             </div>
-            <button
-              type="button"
-              onClick={onToggleFavorite}
-              className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
-                isFavorite
-                  ? 'bg-[#1db954] text-black'
-                  : 'border border-zinc-400 text-zinc-300 hover:border-white hover:text-white'
-              }`}
-            >
-              {isFavorite ? <Check className="w-4 h-4 stroke-[3]" /> : <Plus className="w-4 h-4" />}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {onDownloadTrack && track.source !== 'radio' && track.source !== 'podcast' && (
+                <button
+                  type="button"
+                  onClick={() => onDownloadTrack(track)}
+                  title="Descargar audio completo"
+                  aria-label="Descargar audio completo"
+                  className="w-8 h-8 rounded-full border border-zinc-400 text-zinc-300 hover:border-white hover:text-white flex items-center justify-center transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onToggleFavorite}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                  isFavorite
+                    ? 'bg-[#1db954] text-black'
+                    : 'border border-zinc-400 text-zinc-300 hover:border-white hover:text-white'
+                }`}
+              >
+                {isFavorite ? <Check className="w-4 h-4 stroke-[3]" /> : <Plus className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
         </div>
 

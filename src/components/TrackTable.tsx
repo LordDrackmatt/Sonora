@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Disc3,
+  Download,
   Heart,
   ListPlus,
   MoreHorizontal,
@@ -29,6 +30,7 @@ interface TrackTableProps {
   onRemoveFromPlaylist?: (trackId: string) => void;
   onOpenArtist?: (artistName: string) => void;
   onOpenAlbum?: (albumName: string, artistName?: string, albumId?: string) => void;
+  onDownloadTrack?: (track: Track) => void;
   inlineEntityLinks?: boolean;
   showAlbumColumn?: boolean;
   emptyMessage?: string;
@@ -48,6 +50,7 @@ export function TrackTable({
   onRemoveFromPlaylist,
   onOpenArtist,
   onOpenAlbum,
+  onDownloadTrack,
   inlineEntityLinks = true,
   showAlbumColumn = true,
   emptyMessage = 'No hay canciones en esta lista todavía.',
@@ -344,6 +347,20 @@ export function TrackTable({
                         >
                           <Disc3 className="w-4 h-4 text-zinc-400" />
                           <span>Ir al álbum</span>
+                        </button>
+                      )}
+
+                      {onDownloadTrack && track.source !== 'radio' && track.source !== 'podcast' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDownloadTrack(track);
+                            setOpenMenuIdx(null);
+                          }}
+                          className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-white/10 text-left border-t border-white/10"
+                        >
+                          <Download className="w-4 h-4 text-[#1db954]" />
+                          <span>Descargar audio completo</span>
                         </button>
                       )}
 
