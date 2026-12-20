@@ -163,7 +163,6 @@ function parseManualOrCsvTracks(rawText: string): Track[] {
 export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
   const [linkInput, setLinkInput] = useState('');
   const [markImportedAsFavorites, setMarkImportedAsFavorites] = useState(false);
-  const [followPlaylistArtists, setFollowPlaylistArtists] = useState(true);
   const [importingLinks, setImportingLinks] = useState(false);
 
   const [manualText, setManualText] = useState('');
@@ -174,22 +173,6 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [warningMessage, setWarningMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  const extractTopArtistsFromTracks = (tracks: Track[], maxCount = 20): string[] => {
-    const counts = new Map<string, { name: string; count: number }>();
-    for (const tr of tracks) {
-      const primary = tr.artist.split(/,|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
-      if (!primary || primary.toLowerCase() === 'artista de spotify' || primary.length < 2) continue;
-      const key = primary.toLowerCase();
-      const prev = counts.get(key);
-      if (prev) prev.count += 1;
-      else counts.set(key, { name: primary, count: 1 });
-    }
-    return Array.from(counts.values())
-      .sort((a, b) => b.count - a.count)
-      .slice(0, maxCount)
-      .map((x) => x.name);
-  };
 
   const handleImportLinks = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,10 +202,10 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
         createdAtMs: Date.now(),
       }));
 
-      const directArtists = data.followedArtists ?? [];
-      const inferredArtists = followPlaylistArtists ? extractTopArtistsFromTracks(allTracks, 20) : [];
+      // Save ONLY explicitly followed artists (direct artist links or Follow.json / YourLibrary.json),
+      // never artists extracted from imported playlists or listening history.
       const mergedArtistsMap = new Map<string, string>();
-      for (const name of [...directArtists, ...inferredArtists]) {
+      for (const name of data.followedArtists ?? []) {
         const clean = name.trim();
         if (clean && !mergedArtistsMap.has(clean.toLowerCase())) {
           mergedArtistsMap.set(clean.toLowerCase(), clean);
@@ -406,27 +389,15 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
               />
             </div>
 
-            <div className="space-y-2">
-              <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={followPlaylistArtists}
-                  onChange={(e) => setFollowPlaylistArtists(e.target.checked)}
-                  className="rounded accent-[#1db954] w-4 h-4"
-                />
-                <span>Seguir también a los artistas principales de estas listas</span>
-              </label>
-
-              <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={markImportedAsFavorites}
-                  onChange={(e) => setMarkImportedAsFavorites(e.target.checked)}
-                  className="rounded accent-[#1db954] w-4 h-4"
-                />
-                <span>Guardar también estas canciones en Tus Me Gusta (Favoritos)</span>
-              </label>
-            </div>
+            <label className="flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={markImportedAsFavorites}
+                onChange={(e) => setMarkImportedAsFavorites(e.target.checked)}
+                className="rounded accent-[#1db954] w-4 h-4"
+              />
+              <span>Guardar también estas canciones en Tus Me Gusta (Favoritos)</span>
+            </label>
 
             <button
               type="submit"
