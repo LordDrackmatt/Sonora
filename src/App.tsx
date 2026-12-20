@@ -262,6 +262,8 @@ export default function App() {
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'playlists' | 'artists'>('all');
   const [librarySearch, setLibrarySearch] = useState('');
   const [librarySort, setLibrarySort] = useState<'recent' | 'alpha'>('recent');
+  const [artistSelectMode, setArtistSelectMode] = useState(false);
+  const [selectedArtists, setSelectedArtists] = useState<string[]>([]);
   const [homeChip, setHomeChip] = useState<'all' | 'music'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
@@ -1718,6 +1720,47 @@ export default function App() {
     return list;
   }, [playlists, librarySearch, librarySort]);
 
+  const sidebarArtists = useMemo(() => {
+    let list = followedArtistsList;
+    const q = librarySearch.trim().toLowerCase();
+    if (q) {
+      list = list.filter((name) => name.toLowerCase().includes(q));
+    }
+    if (librarySort === 'alpha') {
+      return [...list].sort((a, b) => a.localeCompare(b, 'es'));
+    }
+    return list;
+  }, [followedArtistsList, librarySearch, librarySort]);
+
+  const selectedArtistsSet = useMemo(() => new Set(selectedArtists), [selectedArtists]);
+
+  const handleToggleSelectArtist = useCallback((artistName: string) => {
+    setSelectedArtists((prev) =>
+      prev.includes(artistName)
+        ? prev.filter((name) => name !== artistName)
+        : [...prev, artistName],
+    );
+  }, []);
+
+  const handleDeleteSelectedArtists = useCallback(() => {
+    if (selectedArtists.length === 0) return;
+    const toRemove = new Set(selectedArtists);
+    setFollowedArtistsList((prev) => prev.filter((name) => !toRemove.has(name)));
+    setFollowedArtistMeta((prev) => {
+      const next = { ...prev };
+      for (const name of toRemove) delete next[name];
+      return next;
+    });
+    const count = toRemove.size;
+    setSelectedArtists([]);
+    setArtistSelectMode(false);
+    showToast(
+      count === 1
+        ? 'Se eliminó 1 artista de tu biblioteca.'
+        : `Se eliminaron ${count} artistas de tu biblioteca.`,
+    );
+  }, [selectedArtists, showToast]);
+
   const activeSearchTerm = (searchQuery.trim() || selectedGenre || '').trim();
 
   useEffect(() => {
@@ -2996,14 +3039,20 @@ export default function App() {
                   {(
                     [
                       { id: 'all', label: 'Todo' },
-                      { id: 'playlists', label: 'Playlists' },
-                      { id: 'artists', label: 'Artistas' },
+                      { id: 'playlists', label: `Playlists (${playlists.length})` },
+                      { id: 'artists', label: `Artistas (${followedArtistsList.length})` },
                     ] as const
                   ).map((tab) => (
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() => setLibraryFilter(tab.id)}
+                      onClick={() => {
+                        setLibraryFilter(tab.id);
+                        if (tab.id !== 'artists') {
+                          setArtistSelectMode(false);
+                          setSelectedArtists([]);
+                        }
+                      }}
                       className={`px-3 py-1 text-xs font-medium rounded-full transition-colors whitespace-nowrap shrink-0 ${
                         libraryFilter === tab.id
                           ? 'bg-white text-black'
@@ -3036,6 +3085,66 @@ export default function App() {
                     {librarySort === 'recent' ? 'Recientes' : 'A–Z'}
                   </button>
                 </div>
+
+                {libraryFilter === 'artists' && followedArtistsList.length > 0 && (
+                  <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                    {!artistSelectMode ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setArtistSelectMode(true);
+                          setSelectedArtists([]);
+                        }}
+                        className="text-[11px] font-medium text-zinc-300 hover:text-white bg-[#232323] hover:bg-[#2e2e2e] px-2.5 py-1 rounded transition-colors"
+                      >
+                        Seleccionar
+                      </button>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allVisibleSelected =
+                                sidebarArtists.length > 0 &&
+                                sidebarArtists.every((name) => selectedArtistsSet.has(name));
+                              if (allVisibleSelected) {
+                                setSelectedArtists([]);
+                              } else {
+                                setSelectedArtists(sidebarArtists);
+                              }
+                            }}
+                            className="text-[11px] font-medium text-zinc-300 hover:text-white bg-[#232323] hover:bg-[#2e2e2e] px-2 py-1 rounded transition-colors"
+                          >
+                            {sidebarArtists.length > 0 &&
+                            sidebarArtists.every((name) => selectedArtistsSet.has(name))
+                              ? 'Ninguno'
+                              : 'Todos'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setArtistSelectMode(false);
+                              setSelectedArtists([]);
+                            }}
+                            className="text-[11px] font-medium text-zinc-400 hover:text-white px-1.5 py-1 rounded transition-colors"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={selectedArtists.length === 0}
+                          onClick={handleDeleteSelectedArtists}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:hover:bg-rose-600 px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Eliminar ({selectedArtists.length})</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -3112,7 +3221,7 @@ export default function App() {
               })}
 
             {(libraryFilter === 'all' || libraryFilter === 'artists') &&
-              followedArtistsList.map((artistName) => {
+              sidebarArtists.map((artistName) => {
                 const artistMeta = followedArtistMeta[artistName];
                 const artistCover =
                   artistMeta?.coverUrl ||
@@ -3120,15 +3229,40 @@ export default function App() {
                   artistInfoByName[artistName]?.coverUrl;
                 const active =
                   currentView.type === 'artist' && currentView.artistName === artistName;
+                const isSelected = selectedArtistsSet.has(artistName);
+                const selecting = libraryFilter === 'artists' && artistSelectMode;
                 return (
                   <button
                     key={artistName}
                     type="button"
-                    onClick={() => void openArtist(artistName, artistMeta?.artistId)}
+                    onClick={() => {
+                      if (selecting) {
+                        handleToggleSelectArtist(artistName);
+                      } else {
+                        setMobileLibraryOpen(false);
+                        void openArtist(artistName, artistMeta?.artistId);
+                      }
+                    }}
                     className={`w-full flex items-center gap-3 p-2 rounded-md text-left transition-colors ${
-                      active ? 'bg-white/10' : 'hover:bg-white/[0.06]'
+                      selecting && isSelected
+                        ? 'bg-[#1db954]/15 ring-1 ring-[#1db954]/50'
+                        : active
+                          ? 'bg-white/10'
+                          : 'hover:bg-white/[0.06]'
                     }`}
                   >
+                    {selecting && (
+                      <span
+                        aria-hidden="true"
+                        className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 border transition-colors ${
+                          isSelected
+                            ? 'bg-[#1db954] border-[#1db954] text-black'
+                            : 'border-zinc-500 text-transparent'
+                        }`}
+                      >
+                        <Check className="w-3 h-3 stroke-[3]" />
+                      </span>
+                    )}
                     <CoverImage
                       src={artistCover}
                       alt={artistName}
