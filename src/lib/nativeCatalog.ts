@@ -1195,20 +1195,94 @@ async function fetchPublicEmbedPlaylist(
   }
 }
 
+let cachedSpotifyAnonToken: { token: string; ts: number } | null = null;
+
+async function getSpotifyAnonymousTokenNative(): Promise<string | null> {
+  if (cachedSpotifyAnonToken && Date.now() - cachedSpotifyAnonToken.ts < 20 * 60 * 1000) {
+    return cachedSpotifyAnonToken.token;
+  }
+  try {
+    const res = await httpRequestText(
+      'https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M',
+      {
+        headers: { 'User-Agent': UA_HEADER, 'Accept-Language': 'es-ES,es;q=0.9' },
+        timeoutMs: 4500,
+      },
+    );
+    if (!res.ok || !res.text) return null;
+    const match = res.text.match(
+      /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/,
+    );
+    if (!match?.[1]) return null;
+    const parsed = JSON.parse(match[1]) as {
+      props?: {
+        pageProps?: {
+          state?: {
+            settings?: {
+              session?: { accessToken?: string };
+            };
+          };
+        };
+      };
+    };
+    const token = parsed.props?.pageProps?.state?.settings?.session?.accessToken;
+    if (token && token.length > 20) {
+      cachedSpotifyAnonToken = { token, ts: Date.now() };
+      return token;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchPublicProfilePlaylists(username: string): Promise<string[]> {
   if (!/^[a-zA-Z0-9._-]{1,120}$/.test(username)) return [];
+  const ids = new Set<string>();
+
+  // Primary: anonymous embed access token -> Spotify public user playlists endpoint
+  const anonToken = await getSpotifyAnonymousTokenNative();
+  if (anonToken) {
+    try {
+      const apiRes = await httpRequestText(
+        `https://api.spotify.com/v1/users/${encodeURIComponent(username)}/playlists?limit=50`,
+        {
+          headers: {
+            Authorization: `Bearer ${anonToken}`,
+            'User-Agent': UA_HEADER,
+          },
+          timeoutMs: 5000,
+        },
+      );
+      if (apiRes.ok && apiRes.text) {
+        const data = JSON.parse(apiRes.text) as {
+          items?: Array<{ id?: string; public?: boolean }>;
+        };
+        for (const item of data.items ?? []) {
+          if (item?.id && /^[a-zA-Z0-9]{10,40}$/.test(item.id) && item.public !== false) {
+            ids.add(item.id);
+          }
+          if (ids.size >= 12) break;
+        }
+        if (ids.size > 0) return Array.from(ids);
+      }
+    } catch {
+      // Fall through to HTML scrape fallback
+    }
+  }
+
+  // Fallback: scrape public profile HTML if available
   const res = await httpRequestText(`https://open.spotify.com/user/${encodeURIComponent(username)}`, {
     headers: { 'User-Agent': UA_HEADER, 'Accept-Language': 'es-ES,es;q=0.9' },
     timeoutMs: 4000,
   });
   if (!res.ok) return [];
-  const ids = new Set<string>();
   for (const m of res.text.matchAll(
     /open\.spotify\.com\/playlist\/([a-zA-Z0-9]{10,40})|spotify:playlist:([a-zA-Z0-9]{10,40})/g,
   )) {
     const id = m[1] || m[2];
     if (id) ids.add(id);
-    if (ids.size >= 10) break;
+    if (ids.size >= 12) break;
   }
   return Array.from(ids);
 }
@@ -1878,6 +1952,13 @@ export interface NativeAudioCandidate {
   url: string;
   userAgent: string;
   videoId: string;
+  source?: 'youtube' | 'internet-archive' | 'audius' | 'soundcloud';
+  format?: 'flac' | 'm4a' | 'mp3' | 'ogg' | 'aac-hls' | 'opus' | 'unknown';
+  bitrateKbps?: number;
+  qualityScore?: number;
+  durationSec?: number;
+  ext?: string;
+  mimeType?: string;
 }
 
 const directAudioCandidatesCache = new Map<
@@ -2493,14 +2574,21 @@ async function resolveSoundCloudCandidatesNative(
           return null;
         };
         const resolvedList = await Promise.all(
-          top.map(async (cand) => {
+          top.map(async (cand): Promise<NativeAudioCandidate | null> => {
             const url = await resolveTranscodingUrl(cand.transcodingUrl);
             if (!url) return null;
+            const isHls = cand.trackId.startsWith('sc_hls_');
             return {
               url,
               userAgent: 'Sonora/1.1',
               videoId: cand.trackId,
-            } satisfies NativeAudioCandidate;
+              source: 'soundcloud',
+              format: isHls ? 'aac-hls' : 'mp3',
+              bitrateKbps: isHls ? 160 : 128,
+              qualityScore: isHls ? 16 : 14,
+              ext: isHls ? 'm4a' : 'mp3',
+              mimeType: isHls ? 'audio/mp4' : 'audio/mpeg',
+            };
           }),
         );
         const out = resolvedList.filter((x): x is NativeAudioCandidate => Boolean(x));
@@ -2633,6 +2721,12 @@ async function resolveAudiusCandidatesNative(
         url: `${host}/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
         userAgent: 'Sonora/1.1',
         videoId: `aud_${cand.id}`,
+        source: 'audius',
+        format: 'mp3',
+        bitrateKbps: 320,
+        qualityScore: 24,
+        ext: 'mp3',
+        mimeType: 'audio/mpeg',
       }));
 
       if (out.length > 0) {
@@ -2653,6 +2747,299 @@ async function resolveAudiusCandidatesNative(
   return run;
 }
 
+const nativeIaCandidatesCache = new Map<
+  string,
+  { ts: number; candidates: NativeAudioCandidate[] }
+>();
+const inflightIaCandidates = new Map<string, Promise<NativeAudioCandidate[]>>();
+
+const IA_JUNK_REGEX =
+  /\b(audiobook|audio\s*book|podcast|radio\s*show|programa|especial|lecture|sermon|interview|entrevista|talk|news|commentary|spoken\s*word|chapter|capitulo|book|libro|comedy|standup|speech|discurso|webinar|course|curso|dj\s*set|mixtape|full\s*album|album\s*completo|compilation|greatest\s*hits)\b/i;
+
+const IA_FILE_BAD_REGEX =
+  /\b(sample|preview|excerpt|clip|snippet|teaser|demo|loop|ringtone|karaoke|instrumental|acapella|a\s*cappella|commentary|intro|outro|skit|interview|entrevista|talk|spoken|chapter)\b/i;
+
+async function resolveInternetArchiveCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLiveIa = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
+    normalizeClassificationText(title),
+  );
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
+    wantLiveIa ? 'live' : 'studio'
+  }`;
+  if (forceRefresh) {
+    nativeIaCandidatesCache.delete(cacheKey);
+  } else {
+    const cached = nativeIaCandidatesCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 30 * 60 * 1000) {
+      return cached.candidates;
+    }
+    const inflight = inflightIaCandidates.get(cacheKey);
+    if (inflight) return inflight;
+  }
+
+  const run = (async (): Promise<NativeAudioCandidate[]> => {
+    try {
+      const safeTitle = cleanTitle.replace(/["'()\\]/g, ' ').trim();
+      const safeArtist = primaryArtist.replace(/["'()\\]/g, ' ').trim();
+      const excl =
+        '-collection:librivoxaudio -collection:podcasts -collection:spokenword -collection:audio_bookspoetry -collection:radioprograms -collection:oldtimeradio -collection:newsandpublicaffairs -collection:audio_religion';
+      const queryExpr = safeArtist
+        ? `mediatype:audio AND ("${safeTitle}") AND ("${safeArtist}") ${excl}`
+        : `mediatype:audio AND ("${safeTitle}") ${excl}`;
+      const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+        queryExpr,
+      )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=collection&fl[]=downloads&rows=8&output=json`;
+
+      const json = await fetchJsonSafe<{
+        response?: {
+          docs?: Array<{
+            identifier?: string;
+            title?: string;
+            creator?: string | string[];
+            subject?: string | string[];
+            collection?: string | string[];
+            downloads?: number;
+          }>;
+        };
+      }>(searchUrl, { timeoutMs: 2800 });
+
+      const docs = json?.response?.docs ?? [];
+      if (docs.length === 0) {
+        nativeIaCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: [] });
+        return [];
+      }
+
+      const wantArtistNorm = normalizeMatchKey(primaryArtist);
+      const filteredIds = docs
+        .filter((doc) => {
+          if (!doc.identifier) return false;
+          const creatorStr = Array.isArray(doc.creator) ? doc.creator.join(' ') : doc.creator || '';
+          const subjStr = Array.isArray(doc.subject) ? doc.subject.join(' ') : doc.subject || '';
+          const colStr = Array.isArray(doc.collection) ? doc.collection.join(' ') : doc.collection || '';
+          const metaBlob = `${doc.title || ''} ${creatorStr} ${subjStr} ${colStr}`;
+          if (IA_JUNK_REGEX.test(metaBlob)) return false;
+          if (!wantLiveIa && hasUnwantedNativeFullVariant(title, doc.title || '')) return false;
+          if (wantArtistNorm) {
+            const hayNorm = normalizeMatchKey(`${doc.title || ''} ${creatorStr}`);
+            if (!hayNorm.includes(wantArtistNorm) && !(creatorStr && artistNamesMatch(creatorStr, primaryArtist))) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => Number(b.downloads || 0) - Number(a.downloads || 0))
+        .slice(0, 4)
+        .map((d) => d.identifier as string);
+
+      if (filteredIds.length === 0) {
+        nativeIaCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: [] });
+        return [];
+      }
+
+      const metadataResults = await Promise.all(
+        filteredIds.map(async (id) => {
+          const meta = await fetchJsonSafe<{
+            metadata?: { title?: string; creator?: string | string[]; mediatype?: string };
+            files?: Array<{
+              name?: string;
+              title?: string;
+              artist?: string;
+              format?: string;
+              length?: string | number;
+              size?: string | number;
+              source?: string;
+            }>;
+          }>(`https://archive.org/metadata/${encodeURIComponent(id)}`, { timeoutMs: 2600 });
+          return { id, meta };
+        }),
+      );
+
+      const candidates: Array<{ score: number; cand: NativeAudioCandidate }> = [];
+      for (const { id, meta } of metadataResults) {
+        if (!meta?.files?.length) continue;
+        const itemTitle = meta.metadata?.title || '';
+        const itemCreator = Array.isArray(meta.metadata?.creator)
+          ? meta.metadata.creator.join(' ')
+          : meta.metadata?.creator || '';
+        if (IA_JUNK_REGEX.test(`${itemTitle} ${itemCreator}`)) continue;
+
+        for (const f of meta.files) {
+          if (!f.name || f.name.startsWith('__') || f.name.includes('_spectrogram')) continue;
+          const lowerName = f.name.toLowerCase();
+          const extMatch = lowerName.match(/\.(flac|m4a|alac|mp3|ogg|opus|aac)$/);
+          if (!extMatch) continue;
+          const rawExt = extMatch[1];
+
+          const fileTitle = (f.title || f.name.split('/').pop()?.replace(/\.[^.]+$/, '') || '').replace(/[_-]+/g, ' ');
+          if (IA_FILE_BAD_REGEX.test(fileTitle) && !IA_FILE_BAD_REGEX.test(title)) continue;
+          if (!wantLiveIa && hasUnwantedNativeFullVariant(title, fileTitle)) continue;
+
+          const titleMatch = matchesNativeSoundCloudTitle(
+            cleanTitle,
+            fileTitle,
+            Boolean(expectedDurationSec && expectedDurationSec > 60),
+          );
+          if (!titleMatch.matched) continue;
+
+          const fileArtist = f.artist || itemCreator || '';
+          const normFileArtist = normalizeMatchKey(fileArtist);
+          const normFileTitle = normalizeMatchKey(fileTitle);
+          if (
+            wantArtistNorm &&
+            !normFileArtist.includes(wantArtistNorm) &&
+            !normFileTitle.includes(wantArtistNorm) &&
+            !(fileArtist && artistNamesMatch(fileArtist, primaryArtist))
+          ) {
+            continue;
+          }
+
+          let durSec = 0;
+          if (typeof f.length === 'number') durSec = f.length;
+          else if (typeof f.length === 'string') {
+            if (f.length.includes(':')) durSec = parseDurationTextToSec(f.length) ?? 0;
+            else durSec = parseFloat(f.length) || 0;
+          }
+          if (durSec < 60 || durSec > 600) continue;
+          if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 20) {
+            continue;
+          }
+
+          const sizeBytes = Number(f.size || 0);
+          const estBitrate =
+            sizeBytes > 0 && durSec > 0 ? Math.round((sizeBytes * 8) / (durSec * 1000)) : 0;
+
+          let format: NativeAudioCandidate['format'] = 'unknown';
+          let ext = rawExt;
+          let mimeType = 'audio/mpeg';
+          let qScore = 0;
+          if (rawExt === 'flac') {
+            format = 'flac';
+            ext = 'flac';
+            mimeType = 'audio/flac';
+            qScore = 40;
+          } else if (rawExt === 'm4a' || rawExt === 'alac' || rawExt === 'aac') {
+            format = 'm4a';
+            ext = 'm4a';
+            mimeType = 'audio/mp4';
+            qScore = 30;
+          } else if (rawExt === 'mp3') {
+            format = 'mp3';
+            ext = 'mp3';
+            mimeType = 'audio/mpeg';
+            if (estBitrate >= 256) qScore = 26;
+            else if (estBitrate >= 192) qScore = 18;
+            else if (estBitrate >= 128) qScore = 10;
+            else qScore = 4;
+          } else if (rawExt === 'ogg' || rawExt === 'opus') {
+            format = rawExt === 'opus' ? 'opus' : 'ogg';
+            ext = rawExt;
+            mimeType = 'audio/ogg';
+            qScore = 14;
+          }
+
+          let score = qScore;
+          if (titleMatch.exact) score += 32;
+          else score += 12;
+          if (normFileArtist && wantArtistNorm && normFileArtist.includes(wantArtistNorm)) score += 14;
+          if (f.source === 'original') score += 6;
+          if (expectedDurationSec && expectedDurationSec > 60) {
+            const diff = Math.abs(durSec - expectedDurationSec);
+            score += Math.max(0, 18 - diff);
+          }
+
+          const encodedPath = f.name
+            .split('/')
+            .map((seg) => encodeURIComponent(seg))
+            .join('/');
+          const safeVid = sanitizeSafeId(`${id}_${rawExt}_${f.name}`, `ia_${format}`);
+          candidates.push({
+            score,
+            cand: {
+              url: `https://archive.org/download/${encodeURIComponent(id)}/${encodedPath}`,
+              userAgent: 'Sonora/1.1',
+              videoId: `ia_${format}_${safeVid}`,
+              source: 'internet-archive',
+              format,
+              bitrateKbps: estBitrate > 0 ? estBitrate : undefined,
+              qualityScore: qScore,
+              durationSec: Math.round(durSec),
+              ext,
+              mimeType,
+            },
+          });
+        }
+      }
+
+      candidates.sort((a, b) => b.score - a.score);
+      const seenUrl = new Set<string>();
+      const out: NativeAudioCandidate[] = [];
+      for (const item of candidates) {
+        if (!seenUrl.has(item.cand.url)) {
+          seenUrl.add(item.cand.url);
+          out.push(item.cand);
+        }
+        if (out.length >= 4) break;
+      }
+
+      nativeIaCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
+      return out;
+    } catch {
+      return [];
+    } finally {
+      inflightIaCandidates.delete(cacheKey);
+    }
+  })();
+
+  inflightIaCandidates.set(cacheKey, run);
+  return run;
+}
+
+function sortCandidatesByQuality(list: NativeAudioCandidate[]): NativeAudioCandidate[] {
+  const seen = new Set<string>();
+  const unique: NativeAudioCandidate[] = [];
+  for (const c of list) {
+    if (c?.url && !seen.has(c.url)) {
+      seen.add(c.url);
+      unique.push(c);
+    }
+  }
+  return unique.sort((a, b) => {
+    const aHls = a.videoId.startsWith('sc_hls_') ? 1 : 0;
+    const bHls = b.videoId.startsWith('sc_hls_') ? 1 : 0;
+    if (aHls !== bHls) return aHls - bHls;
+    return (b.qualityScore ?? 12) - (a.qualityScore ?? 12);
+  });
+}
+
+export async function resolveBestDownloadableAudioNative(
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<NativeAudioCandidate | null> {
+  if (!title.trim()) return null;
+  const [ia, aud, sc] = await Promise.all([
+    resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, false),
+    resolveAudiusCandidatesNative(title, artist || '', durationSec, false),
+    resolveSoundCloudCandidatesNative(title, artist || '', durationSec, false),
+  ]);
+  const downloadable = sortCandidatesByQuality([
+    ...ia,
+    ...aud,
+    ...sc.filter((c) => !c.videoId.startsWith('sc_hls_')),
+  ]);
+  if (downloadable.length > 0) return downloadable[0];
+  return null;
+}
+
 export async function resolveAltDirectAudioCandidatesNative(
   title: string,
   artist: string,
@@ -2660,78 +3047,92 @@ export async function resolveAltDirectAudioCandidatesNative(
   forceRefresh = false,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
+  const iaPromise = resolveInternetArchiveCandidatesNative(
+    title,
+    artist || '',
+    durationSec,
+    forceRefresh,
+  );
   const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh);
   const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh);
-  const collected: NativeAudioCandidate[] = [];
-  const seenUrls = new Set<string>();
-  const pushUnique = (list: NativeAudioCandidate[]) => {
-    for (const c of list) {
-      if (c?.url && !seenUrls.has(c.url)) {
-        seenUrls.add(c.url);
-        collected.push(c);
-      }
-    }
-  };
 
+  let iaResult: NativeAudioCandidate[] = [];
   let scResult: NativeAudioCandidate[] = [];
   let audResult: NativeAudioCandidate[] = [];
 
-  const first = await new Promise<'sc' | 'aud' | 'done'>((resolve) => {
+  const first = await new Promise<'ia' | 'sc' | 'aud' | 'done'>((resolve) => {
+    let iaDone = false;
     let scDone = false;
     let audDone = false;
     let settled = false;
-    const finish = (kind: 'sc' | 'aud' | 'done') => {
+    const checkDone = () => {
+      if (iaDone && scDone && audDone) finish('done');
+    };
+    const finish = (kind: 'ia' | 'sc' | 'aud' | 'done') => {
       if (settled) return;
       settled = true;
       resolve(kind);
     };
+    void iaPromise
+      .then((res) => {
+        iaDone = true;
+        iaResult = res;
+        if (res.length > 0) finish('ia');
+        else checkDone();
+      })
+      .catch(() => {
+        iaDone = true;
+        checkDone();
+      });
     void scPromise
       .then((res) => {
         scDone = true;
         scResult = res;
         if (res.length > 0) finish('sc');
-        else if (audDone) finish('done');
+        else checkDone();
       })
       .catch(() => {
         scDone = true;
-        if (audDone) finish('done');
+        checkDone();
       });
     void audPromise
       .then((res) => {
         audDone = true;
         audResult = res;
         if (res.length > 0) finish('aud');
-        else if (scDone) finish('done');
+        else checkDone();
       })
       .catch(() => {
         audDone = true;
-        if (scDone) finish('done');
+        checkDone();
       });
   });
 
-  if (first === 'sc') {
-    const audQuick = await Promise.race([
-      audPromise,
-      new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 40)),
-    ]);
-    pushUnique(scResult.filter((c) => !c.videoId.startsWith('sc_hls_')));
-    pushUnique(audQuick.length > 0 ? audQuick : audResult);
-    pushUnique(scResult.filter((c) => c.videoId.startsWith('sc_hls_')));
-    return collected;
-  }
+  if (first === 'done') return [];
 
-  if (first === 'aud') {
-    const scQuick = await Promise.race([
-      scPromise,
-      new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 200)),
-    ]);
-    pushUnique(scQuick.filter((c) => !c.videoId.startsWith('sc_hls_')));
-    pushUnique(audResult);
-    pushUnique(scQuick.filter((c) => c.videoId.startsWith('sc_hls_')));
-    return collected;
-  }
+  // Brief grace window so higher-quality FLAC/M4A/MP3 from Internet Archive or Audius can join fast hits
+  const [iaQuick, audQuick, scQuick] = await Promise.all([
+    first === 'ia'
+      ? Promise.resolve(iaResult)
+      : Promise.race([
+          iaPromise,
+          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(iaResult), 240)),
+        ]),
+    first === 'aud'
+      ? Promise.resolve(audResult)
+      : Promise.race([
+          audPromise,
+          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(audResult), 120)),
+        ]),
+    first === 'sc'
+      ? Promise.resolve(scResult)
+      : Promise.race([
+          scPromise,
+          new Promise<NativeAudioCandidate[]>((r) => setTimeout(() => r(scResult), 180)),
+        ]),
+  ]);
 
-  return collected;
+  return sortCandidatesByQuality([...iaQuick, ...audQuick, ...scQuick]);
 }
 
 export async function resolveNativeDirectAudioCandidates(
@@ -2863,7 +3264,10 @@ export async function resolveNativeDirectAudioCandidates(
     }
   };
 
-  // Start SoundCloud & Audius lookups in parallel immediately so fallback adds zero latency if YouTube fails
+  // Start Internet Archive, SoundCloud & Audius lookups in parallel immediately
+  const iaPromise = title
+    ? resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, forceRefresh)
+    : Promise.resolve<NativeAudioCandidate[]>([]);
   const scPromise = title
     ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh)
     : Promise.resolve<NativeAudioCandidate[]>([]);
@@ -2911,9 +3315,12 @@ export async function resolveNativeDirectAudioCandidates(
   }
 
   if (ytCollected.length > 0) {
-    // Keep startup snappy: brief 60ms window for already-running SoundCloud/Audius backups
-    pushUnique(ytCollected);
-    const [scQuick, audQuick] = await Promise.all([
+    // Keep startup snappy: brief 80ms window for already-running Internet Archive/Audius/SoundCloud backups
+    const [iaQuick, scQuick, audQuick] = await Promise.all([
+      Promise.race([
+        iaPromise,
+        new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 80)),
+      ]),
       Promise.race([
         scPromise,
         new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
@@ -2923,16 +3330,20 @@ export async function resolveNativeDirectAudioCandidates(
         new Promise<NativeAudioCandidate[]>((resolve) => setTimeout(() => resolve([]), 60)),
       ]),
     ]);
-    pushUnique(scQuick.filter((c) => !c.videoId.startsWith('sc_hls_')));
-    pushUnique(audQuick);
-    pushUnique(scQuick.filter((c) => c.videoId.startsWith('sc_hls_')));
+    // Prefer lossless FLAC/M4A from Internet Archive ahead of YT when matched identically
+    const losslessIa = iaQuick.filter((c) => c.format === 'flac' || c.format === 'm4a');
+    pushUnique(losslessIa);
+    pushUnique(ytCollected);
+    pushUnique(sortCandidatesByQuality([...iaQuick, ...audQuick, ...scQuick]));
     return collected;
   }
 
-  const [scCandidates, audCandidates] = await Promise.all([scPromise, audPromise]);
-  pushUnique(scCandidates.filter((c) => !c.videoId.startsWith('sc_hls_')));
-  pushUnique(audCandidates);
-  pushUnique(scCandidates.filter((c) => c.videoId.startsWith('sc_hls_')));
+  const [iaCandidates, scCandidates, audCandidates] = await Promise.all([
+    iaPromise,
+    scPromise,
+    audPromise,
+  ]);
+  pushUnique(sortCandidatesByQuality([...iaCandidates, ...audCandidates, ...scCandidates]));
 
   return collected;
 }
@@ -5892,10 +6303,15 @@ export async function fetchPodcastDetailNative(rawPodcastId: string): Promise<{
 
 export async function importSpotifyNative(
   rawInput: string,
-): Promise<{ playlists?: ImportedPlaylistPayload[]; error?: string }> {
+): Promise<{
+  playlists?: ImportedPlaylistPayload[];
+  followedArtists?: string[];
+  warning?: string;
+  error?: string;
+}> {
   const input = rawInput.trim();
-  if (!input || input.length > 4000) {
-    return { error: 'Pega un enlace de playlist o un usuario público de Spotify.' };
+  if (!input || input.length > 8000) {
+    return { error: 'Pega un enlace de perfil, playlist o artista público de Spotify.' };
   }
 
   const expandedInput = await resolveShortSpotifyUrl(input);
@@ -5907,39 +6323,72 @@ export async function importSpotifyNative(
     if (id) playlistIds.add(id);
   }
 
-  let username: string | null = null;
-  if (playlistIds.size === 0) {
-    const userUrlMatch = expandedInput.match(
-      /open\.spotify\.com\/(?:intl-[a-z]{2}\/)?user\/([a-zA-Z0-9._-]{1,120})/,
-    );
-    const userUriMatch = expandedInput.match(/^spotify:user:([a-zA-Z0-9._-]{1,120})$/);
-    if (userUrlMatch?.[1]) username = userUrlMatch[1];
-    else if (userUriMatch?.[1]) username = userUriMatch[1];
-    else if (/^[a-zA-Z0-9._-]{1,120}$/.test(input)) username = input;
+  const artistIds = new Set<string>();
+  for (const match of expandedInput.matchAll(
+    /open\.spotify\.com\/(?:intl-[a-z]{2}\/)?artist\/([a-zA-Z0-9]{10,40})|spotify:artist:([a-zA-Z0-9]{10,40})/g,
+  )) {
+    const id = match[1] || match[2];
+    if (id) artistIds.add(id);
   }
 
-  if (playlistIds.size === 0 && username) {
+  let username: string | null = null;
+  const userUrlMatch = expandedInput.match(
+    /open\.spotify\.com\/(?:intl-[a-z]{2}\/)?user\/([a-zA-Z0-9._-]{1,120})/,
+  );
+  const userUriMatch = expandedInput.match(/spotify:user:([a-zA-Z0-9._-]{1,120})/);
+  if (userUrlMatch?.[1]) username = userUrlMatch[1];
+  else if (userUriMatch?.[1]) username = userUriMatch[1];
+  else if (
+    playlistIds.size === 0 &&
+    artistIds.size === 0 &&
+    /^[a-zA-Z0-9._-]{1,120}$/.test(input)
+  ) {
+    username = input;
+  }
+
+  if (username) {
     const discovered = await fetchPublicProfilePlaylists(username);
     for (const id of discovered) playlistIds.add(id);
   }
 
-  if (playlistIds.size === 0) {
+  if (playlistIds.size === 0 && artistIds.size === 0) {
     return {
       error: username
-        ? `No se encontraron listas públicas visibles en el perfil "${username}". Abre la lista en Spotify, pulsa Compartir → Copiar enlace de la lista y pégalo aquí.`
-        : 'No se detectó un enlace de playlist válido de Spotify (por ejemplo: https://open.spotify.com/playlist/...).',
+        ? `No se encontraron listas públicas visibles en el perfil "${username}". Comprueba que tu perfil y tus listas sean públicos, o pega el enlace directo de cada lista.`
+        : 'No se detectó un enlace válido de perfil, playlist o artista de Spotify.',
     };
   }
 
-  const imported: ImportedPlaylistPayload[] = [];
-  for (const id of Array.from(playlistIds).slice(0, 10)) {
+  const importedPlaylists: ImportedPlaylistPayload[] = [];
+  for (const id of Array.from(playlistIds).slice(0, 12)) {
     const pl = await fetchPublicEmbedPlaylist(id);
-    if (pl) imported.push(pl);
+    if (pl) importedPlaylists.push(pl);
   }
 
-  if (imported.length === 0) {
-    return { error: 'No se pudo leer esa lista. Comprueba que la lista de Spotify sea pública.' };
+  const followedArtists: string[] = [];
+  const seenArtists = new Set<string>();
+  for (const aid of Array.from(artistIds).slice(0, 20)) {
+    const artistData = await fetchSpotifyEmbedArtist(aid);
+    const name = artistData?.artist?.name?.trim();
+    if (name && !seenArtists.has(name.toLowerCase())) {
+      seenArtists.add(name.toLowerCase());
+      followedArtists.push(name);
+    }
   }
 
-  return { playlists: imported };
+  if (importedPlaylists.length === 0 && followedArtists.length === 0) {
+    return {
+      error: 'No se pudo leer ese contenido de Spotify. Comprueba que sea público.',
+    };
+  }
+
+  const warning = username
+    ? 'Spotify restringe el acceso público a tu lista privada de «Siguiendo» sin autorización oficial. Se importaron tus listas públicas; puedes añadir los artistas principales de tus listas con la casilla inferior, pegar enlaces de artista o subir Follow.json / YourLibrary.json.'
+    : undefined;
+
+  return {
+    playlists: importedPlaylists,
+    followedArtists,
+    warning,
+  };
 }

@@ -23,6 +23,7 @@ import {
   resolveFullTrackNative,
   resolveFallbackAudioUrlNative,
   resolveAltDirectAudioCandidatesNative,
+  resolveBestDownloadableAudioNative,
   resolveNativeDirectAudioCandidates,
   resolveNativeDirectAudioUrl,
   resolvePlayableRadioStreamNative,
@@ -250,6 +251,37 @@ export async function fetchAltTrackDirectAudioCandidates(
   } catch {
     return [];
   }
+}
+
+export async function resolveBestDownloadableAudio(
+  title: string,
+  artist: string,
+  durationSec?: number,
+): Promise<NativeAudioCandidate | null> {
+  if (!title.trim()) return null;
+  if (isNativeApp()) {
+    try {
+      return await resolveBestDownloadableAudioNative(title, artist, durationSec);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function getDownloadTrackUrl(opts: {
+  title: string;
+  artist: string;
+  durationSec?: number;
+}): string {
+  const params = new URLSearchParams({
+    title: opts.title,
+    artist: opts.artist,
+  });
+  if (opts.durationSec && opts.durationSec > 35) {
+    params.set('durationSec', String(Math.round(opts.durationSec)));
+  }
+  return apiUrl(`/api/catalog/download-track?${params.toString()}`);
 }
 
 export async function fetchFullTrackDirectAudioCandidates(
@@ -523,7 +555,12 @@ export async function fetchPodcastDetail(podcastId: string): Promise<{
 
 export async function importSpotifyPlaylists(
   input: string,
-): Promise<{ playlists?: ImportedPlaylistPayload[]; error?: string }> {
+): Promise<{
+  playlists?: ImportedPlaylistPayload[];
+  followedArtists?: string[];
+  warning?: string;
+  error?: string;
+}> {
   if (hasBackendServer()) {
     const resp = await fetch(apiUrl('/api/import/spotify'), {
       method: 'POST',
@@ -532,12 +569,18 @@ export async function importSpotifyPlaylists(
     });
     const data = (await resp.json()) as {
       playlists?: ImportedPlaylistPayload[];
+      followedArtists?: string[];
+      warning?: string;
       error?: string;
     };
     if (!resp.ok) {
       return { error: data.error || 'No se pudieron importar las listas.' };
     }
-    return { playlists: data.playlists ?? [] };
+    return {
+      playlists: data.playlists ?? [],
+      followedArtists: data.followedArtists ?? [],
+      warning: data.warning,
+    };
   }
   return importSpotifyNative(input);
 }
