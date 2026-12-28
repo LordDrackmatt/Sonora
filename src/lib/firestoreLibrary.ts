@@ -231,7 +231,7 @@ export async function savePlaylistToFirestore(uid: string, playlist: Playlist): 
   const path = `users/${safeUid}/playlists/${safeId}`;
   const ref = doc(db, 'users', safeUid, 'playlists', safeId);
 
-  const boundedTrackIds = playlist.trackIds.slice(0, 200).map(sanitizeId);
+  const boundedTrackIds = playlist.trackIds.slice(0, 2000).map(sanitizeId);
   try {
     const existingSnap = await getDoc(ref);
     if (existingSnap.exists()) {
