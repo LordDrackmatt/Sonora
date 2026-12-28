@@ -220,6 +220,17 @@ class SonoraAudioEngine {
   private nativeTriedUrls = new Set<string>();
   private nativeTriedUrlsGen = -1;
   private nativeFailedSources = new Map<string, number>();
+  private nativeFailedSourceErrors = new Map<string, string>();
+  private nativeYtIframeFallbackGen = -1;
+  private lastYtErrorCode: number | null = null;
+  private nativePendingFallbackError: {
+    gen: number;
+    track: Track;
+    message: string;
+    code: 'STREAM_ERROR' | 'NOT_FOUND';
+    detail: string;
+    sourcesChecked: string[];
+  } | null = null;
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -564,12 +575,16 @@ class SonoraAudioEngine {
       this.nativeTriedUrlsGen = gen;
       this.nativeTriedUrls.clear();
       this.nativeFailedSources.clear();
+      this.nativeFailedSourceErrors.clear();
     }
     const failedCand = this.nativeCandidates[this.nativeCandidateIndex];
     if (failedCand?.url) {
       this.nativeTriedUrls.add(failedCand.url);
       const srcLabel = failedCand.source || (failedCand.videoId?.startsWith('pt_hls_dm_') ? 'dailymotion' : 'youtube');
       this.nativeFailedSources.set(srcLabel, (this.nativeFailedSources.get(srcLabel) || 0) + 1);
+      if (exoErrMsg && !this.nativeFailedSourceErrors.has(srcLabel)) {
+        this.nativeFailedSourceErrors.set(srcLabel, exoErrMsg);
+      }
     } else if (this.nativeFallbackUrl) {
       this.nativeTriedUrls.add(this.nativeFallbackUrl);
     }
@@ -696,39 +711,70 @@ class SonoraAudioEngine {
             return;
           }
         }
-        // Build honest diagnostic report showing which sources actually returned streams & failed in ExoPlayer
+        // Build honest per-source diagnostic report showing every source's actual ExoPlayer error
         const failedSummary = Array.from(this.nativeFailedSources.entries())
-          .map(([src, cnt]) => `${src} (${cnt} ${cnt === 1 ? 'falló' : 'fallaron'})`)
+          .map(([src, cnt]) => {
+            const perErr = this.nativeFailedSourceErrors.get(src);
+            const countTxt = `${cnt} ${cnt === 1 ? 'falló' : 'fallaron'}`;
+            return perErr ? `${src} (${countTxt}: ${perErr})` : `${src} (${countTxt})`;
+          })
           .join(', ');
         const hadCandidates = this.nativeTriedUrls.size > 0;
-        const exoNote = exoErrMsg ? ` · ExoPlayer: ${exoErrMsg}` : '';
+        const exoNote =
+          this.nativeFailedSourceErrors.size === 0 && exoErrMsg ? ` · ExoPlayer: ${exoErrMsg}` : '';
+        const sourcesList = [
+          'YouTube Music',
+          'SoundCloud',
+          'Audius',
+          'Odysee',
+          'Dailymotion',
+          'Internet Archive',
+          'Bandcamp',
+          'PeerTube',
+          'Funkwhale',
+          'Wikimedia',
+        ];
+        const pendingError = {
+          gen,
+          track,
+          message: hadCandidates
+            ? 'Se encontró la canción, pero ningún servidor de audio pudo reproducirla en el móvil.'
+            : 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          code: (hadCandidates ? 'STREAM_ERROR' : 'NOT_FOUND') as 'STREAM_ERROR' | 'NOT_FOUND',
+          detail: hadCandidates
+            ? `Rechazadas por el reproductor: ${failedSummary || 'sin detalle'}${exoNote}.`
+            : 'Se consultaron YouTube Music, SoundCloud, Audius, Odysee, Dailymotion, Internet Archive, Bandcamp, PeerTube, Funkwhale y Wikimedia.',
+          sourcesChecked: sourcesList,
+        };
+
+        // Final fallback on Android APK: official YouTube IFrame Player runs YouTube's own
+        // BotGuard/PO-token engine inside WebView when direct googlevideo.com streams return HTTP 403.
+        if (
+          fallbackIds.length > 0 &&
+          this.nativeYtIframeFallbackGen !== gen &&
+          this.ytFailedGen !== gen
+        ) {
+          this.nativeYtIframeFallbackGen = gen;
+          this.nativePendingFallbackError = pendingError;
+          this.lastYtErrorCode = null;
+          this.syncAndroidNativeMedia(true, track);
+          const ytPlayer = await this.ensureYouTubePlayer();
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (ytPlayer && this.startYouTubePlayback(fallbackIds, ytPlayer, resumePos, gen)) {
+            return;
+          }
+          this.nativePendingFallbackError = null;
+        }
+
         // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
-        this.onErrorCb?.(
-          hadCandidates
-            ? 'Se encontró la canción, pero ningún servidor de audio pudo reproducirla en el móvil.'
-            : 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
-          {
-            track,
-            code: hadCandidates ? 'STREAM_ERROR' : 'NOT_FOUND',
-            detail: hadCandidates
-              ? `Rechazadas por el reproductor: ${failedSummary || 'sin detalle'}${exoNote}.`
-              : 'Se consultaron YouTube Music, SoundCloud, Audius, Odysee, Dailymotion, Internet Archive, Bandcamp, PeerTube, Funkwhale y Wikimedia.',
-            sourcesChecked: [
-              'YouTube Music',
-              'SoundCloud',
-              'Audius',
-              'Odysee',
-              'Dailymotion',
-              'Internet Archive',
-              'Bandcamp',
-              'PeerTube',
-              'Funkwhale',
-              'Wikimedia',
-            ],
-          },
-        );
+        this.onErrorCb?.(pendingError.message, {
+          track,
+          code: pendingError.code,
+          detail: pendingError.detail,
+          sourcesChecked: pendingError.sourcesChecked,
+        });
       })();
       return;
     }
@@ -1648,7 +1694,8 @@ class SonoraAudioEngine {
             onStateChange: (ev) => {
               this.handleYtStateChange(ev.data, ev.target);
             },
-            onError: () => {
+            onError: (ev: { data?: number }) => {
+              this.lastYtErrorCode = typeof ev?.data === 'number' ? ev.data : null;
               this.handleYtError();
             },
           },
@@ -1691,9 +1738,14 @@ class SonoraAudioEngine {
     if (state === 1) {
       this.ytHasStartedPlaying = true;
       this.ytAutoResumeAttempts = 0;
+      this.lastYtErrorCode = null;
+      this.nativePendingFallbackError = null;
       this.clearYtWatchdog();
       this.clearYtBgFallbackTimer();
       this.startKeepAlive();
+      if (isNativeApp()) {
+        this.syncAndroidNativeMedia(true, this.currentTrack);
+      }
       if (this.muted) player.mute();
       else {
         player.unMute();
@@ -1804,6 +1856,23 @@ class SonoraAudioEngine {
 
     this.ytFailedGen = gen;
     this.stopYtOnly(true);
+    if (this.nativePendingFallbackError && this.nativePendingFallbackError.gen === gen) {
+      const pending = this.nativePendingFallbackError;
+      this.nativePendingFallbackError = null;
+      const ytNote =
+        this.lastYtErrorCode !== null
+          ? ` · YouTube IFrame: error ${this.lastYtErrorCode}`
+          : ' · YouTube IFrame: no inició';
+      this.isPlaying = false;
+      this.syncAndroidNativeMedia(false, pending.track);
+      this.onErrorCb?.(pending.message, {
+        track: pending.track,
+        code: pending.code,
+        detail: `${pending.detail.replace(/\.$/, '')}${ytNote}.`,
+        sourcesChecked: pending.sourcesChecked,
+      });
+      return;
+    }
     if (!isNativeApp() && hasBackendServer()) {
       const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
       void this.resolveServerStreamCached(track, this.ytCandidates).then((st) => {
@@ -1866,7 +1935,7 @@ class SonoraAudioEngine {
       const state = this.ytPlayer?.getPlayerState?.();
       if (this.ytHasStartedPlaying || state === 1 || state === 3) return;
       this.handleYtError();
-    }, 3000);
+    }, isNativeApp() ? 5500 : 3000);
   }
 
   private clearYtPollTimer(): void {
