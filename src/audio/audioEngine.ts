@@ -1,6 +1,7 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   buildTrackStreamUrl,
+  fetchAllOpenArchiveCandidates,
   fetchAltTrackDirectAudioCandidates,
   fetchFullTrackDirectAudioCandidates,
   fetchFullTrackVideoIds,
@@ -22,6 +23,7 @@ interface SonoraMediaStatePayload {
   generation?: number;
   endedGen?: number;
   errorGen?: number;
+  errorMsg?: string;
   positionSec?: number;
   durationSec?: number;
   autoTrackId?: string;
@@ -208,6 +210,9 @@ class SonoraAudioEngine {
   >();
   private htmlCutoffRetriedGen = -1;
   private serverStreamFailedGen = -1;
+  private nativeTriedUrls = new Set<string>();
+  private nativeTriedUrlsGen = -1;
+  private nativeFailedSources = new Map<string, number>();
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -541,11 +546,25 @@ class SonoraAudioEngine {
     }
   }
 
-  private handleNativeFailure(): void {
+  private handleNativeFailure(exoErrMsg?: string): void {
     if (!this.usingNativeService || this.nativeErrorHandled) return;
     const gen = this.nativePlayGen;
     const track = this.nativeTrack;
     const resumePos = Math.max(0, Math.floor(this.positionSec));
+
+    if (this.nativeTriedUrlsGen !== gen) {
+      this.nativeTriedUrlsGen = gen;
+      this.nativeTriedUrls.clear();
+      this.nativeFailedSources.clear();
+    }
+    const failedCand = this.nativeCandidates[this.nativeCandidateIndex];
+    if (failedCand?.url) {
+      this.nativeTriedUrls.add(failedCand.url);
+      const srcLabel = failedCand.source || (failedCand.videoId?.startsWith('pt_hls_dm_') ? 'dailymotion' : 'youtube');
+      this.nativeFailedSources.set(srcLabel, (this.nativeFailedSources.get(srcLabel) || 0) + 1);
+    } else if (this.nativeFallbackUrl) {
+      this.nativeTriedUrls.add(this.nativeFallbackUrl);
+    }
 
     // Retry next ExoPlayer direct-audio candidate before falling back to WebView
     const nextCandidateIdx = this.nativeCandidateIndex + 1;
@@ -557,7 +576,7 @@ class SonoraAudioEngine {
     ) {
       const nextCand = this.nativeCandidates[nextCandidateIdx];
       this.nativeCandidateIndex = nextCandidateIdx;
-      if (nextCand?.url) {
+      if (nextCand?.url && !this.nativeTriedUrls.has(nextCand.url)) {
         this.nativeErrorHandled = true;
         void this.invokeNativePlayUrl(
           nextCand.url,
@@ -577,7 +596,7 @@ class SonoraAudioEngine {
             return;
           }
           this.nativeErrorHandled = false;
-          this.handleNativeFailure();
+          this.handleNativeFailure('invoke_failed');
         });
         return;
       }
@@ -598,7 +617,9 @@ class SonoraAudioEngine {
     }
 
     if (this.isAndroidNative()) {
-      const triedUrls = new Set(triedCandidates.map((c) => c.url));
+      for (const c of triedCandidates) {
+        if (c?.url) this.nativeTriedUrls.add(c.url);
+      }
       const cacheKey = this.getFullTrackCacheKey(track);
       this.prefetchedNativeCandidates.delete(cacheKey);
       void (async () => {
@@ -609,14 +630,32 @@ class SonoraAudioEngine {
         ) {
           this.nativeAltRetryGen = gen;
           const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-          const altRaw = await fetchFullTrackDirectAudioCandidates(
-            fallbackIds,
+          // Run ALL 9 open-source archives (incl. Dailymotion, Odysee, SC, Audius, IA, Bandcamp, PeerTube, Funkwhale, Wikimedia)
+          // in parallel instead of only re-querying YouTube (which caused endless YouTube 403 loops)!
+          const allOpenPromise = fetchAllOpenArchiveCandidates(
             track.title,
             track.artist,
             expectedDur,
             true,
+            track.album,
           );
-          const altCandidates = altRaw.filter((c) => c.url && !triedUrls.has(c.url));
+          const ytTriedCount = this.nativeFailedSources.get('youtube') || 0;
+          const ytRetryPromise =
+            ytTriedCount === 0 && fallbackIds.length > 0
+              ? fetchFullTrackDirectAudioCandidates(
+                  fallbackIds,
+                  track.title,
+                  track.artist,
+                  expectedDur,
+                  true,
+                  track.album,
+                )
+              : Promise.resolve([] as NativeAudioCandidate[]);
+
+          const [allOpen, ytRetry] = await Promise.all([allOpenPromise, ytRetryPromise]);
+          const altCandidates = [...allOpen, ...ytRetry].filter(
+            (c) => c.url && !this.nativeTriedUrls.has(c.url),
+          );
           if (this.playGeneration !== gen || !this.isPlaying) return;
           const firstAlt = altCandidates[0];
           if (firstAlt?.url) {
@@ -649,15 +688,37 @@ class SonoraAudioEngine {
             return;
           }
         }
+        // Build honest diagnostic report showing which sources actually returned streams & failed in ExoPlayer
+        const failedSummary = Array.from(this.nativeFailedSources.entries())
+          .map(([src, cnt]) => `${src} (${cnt} ${cnt === 1 ? 'falló' : 'fallaron'})`)
+          .join(', ');
+        const hadCandidates = this.nativeTriedUrls.size > 0;
+        const exoNote = exoErrMsg ? ` · ExoPlayer: ${exoErrMsg}` : '';
         // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
-          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          hadCandidates
+            ? 'Se encontró la canción, pero ningún servidor de audio pudo reproducirla en el móvil.'
+            : 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
           {
             track,
-            code: 'NOT_FOUND',
-            detail: 'Todos los servidores abiertos y directos fallaron o no tienen la versión de estudio.',
+            code: hadCandidates ? 'STREAM_ERROR' : 'NOT_FOUND',
+            detail: hadCandidates
+              ? `Rechazadas por el reproductor: ${failedSummary || 'sin detalle'}${exoNote}.`
+              : 'Se consultaron YouTube Music, SoundCloud, Audius, Odysee, Dailymotion, Internet Archive, Bandcamp, PeerTube, Funkwhale y Wikimedia.',
+            sourcesChecked: [
+              'YouTube Music',
+              'SoundCloud',
+              'Audius',
+              'Odysee',
+              'Dailymotion',
+              'Internet Archive',
+              'Bandcamp',
+              'PeerTube',
+              'Funkwhale',
+              'Wikimedia',
+            ],
           },
         );
       })();
@@ -689,7 +750,7 @@ class SonoraAudioEngine {
       return;
     }
     if (Number(st.errorGen || 0) === this.nativeGen) {
-      this.handleNativeFailure();
+      this.handleNativeFailure(st.errorMsg);
       return;
     }
     if (!this.isPlaying) return;
