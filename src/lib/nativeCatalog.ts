@@ -4439,15 +4439,33 @@ export async function resolveNativeDirectAudioCandidates(
     }
   })();
 
+  const visionosClient: MobileClientConfig = {
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    headers: {
+      'X-YouTube-Client-Name': '101',
+      'X-YouTube-Client-Version': '1.02',
+    },
+    client: {
+      clientName: 'VISIONOS',
+      clientVersion: '1.02',
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1',
+      osName: 'visionOS',
+      osVersion: '26.5',
+      hl: 'es',
+      gl: 'ES',
+    },
+  };
+
   const vrClient: MobileClientConfig = {
-    ua: NATIVE_VR_USER_AGENT,
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
     headers: {
       'X-YouTube-Client-Name': '28',
-      'X-YouTube-Client-Version': '1.60.19',
+      'X-YouTube-Client-Version': '1.65.10',
     },
     client: {
       clientName: 'ANDROID_VR',
-      clientVersion: '1.60.19',
+      clientVersion: '1.65.10',
       deviceMake: 'Oculus',
       deviceModel: 'Quest 3',
       osName: 'Android',
@@ -4477,8 +4495,8 @@ export async function resolveNativeDirectAudioCandidates(
   };
 
   const primaryClients: MobileClientConfig[] = isIosNative
-    ? [iosClient, vrClient]
-    : [vrClient, iosClient];
+    ? [visionosClient, iosClient, vrClient]
+    : [visionosClient, vrClient];
 
   const fallbackClient: MobileClientConfig = {
     ua: NATIVE_ANDROID_USER_AGENT,
@@ -4502,6 +4520,7 @@ export async function resolveNativeDirectAudioCandidates(
     videoId: string,
     cfg: MobileClientConfig,
     visitorData: string,
+    apiKey?: string,
   ): Promise<NativeAudioCandidate[]> => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -4512,7 +4531,10 @@ export async function resolveNativeDirectAudioCandidates(
     const clientPayload = visitorData
       ? { ...cfg.client, visitorData }
       : cfg.client;
-    const res = await fetchJsonSafe<InnertubePlayerResponse>(cleanPlayerUrl, {
+    const reqUrl = apiKey
+      ? `${cleanPlayerUrl}&key=${encodeURIComponent(apiKey)}`
+      : cleanPlayerUrl;
+    const res = await fetchJsonSafe<InnertubePlayerResponse>(reqUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -4521,7 +4543,7 @@ export async function resolveNativeDirectAudioCandidates(
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 2200,
+      timeoutMs: 2400,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
@@ -4555,25 +4577,36 @@ export async function resolveNativeDirectAudioCandidates(
     if (cachedHit) {
       ytCollected = cachedHit.candidates;
     } else {
-      const { visitorData } = await Promise.race([
+      const { visitorData, apiKey } = await Promise.race([
         visitorCtxPromise,
         new Promise<{ visitorData: string; apiKey: string }>((resolve) =>
-          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 600),
+          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 1200),
         ),
       ]);
       const primaryResults = await Promise.all(
-        validIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg, visitorData))),
+        validIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg, visitorData, apiKey))),
       );
       const perBatch: NativeAudioCandidate[] = [];
+      const seenBatchUrls = new Set<string>();
       for (const list of primaryResults) {
-        perBatch.push(...list);
+        for (const cand of list) {
+          if (cand.url && !seenBatchUrls.has(cand.url)) {
+            seenBatchUrls.add(cand.url);
+            perBatch.push(cand);
+          }
+        }
       }
       if (perBatch.length === 0) {
         const fbResults = await Promise.all(
-          validIds.map((vid) => queryClient(vid, fallbackClient, visitorData)),
+          validIds.map((vid) => queryClient(vid, fallbackClient, visitorData, apiKey)),
         );
         for (const list of fbResults) {
-          perBatch.push(...list);
+          for (const cand of list) {
+            if (cand.url && !seenBatchUrls.has(cand.url)) {
+              seenBatchUrls.add(cand.url);
+              perBatch.push(cand);
+            }
+          }
         }
       }
       if (perBatch.length > 0) {
