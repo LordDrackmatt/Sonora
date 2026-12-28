@@ -212,12 +212,80 @@ function loadLocalSnapshot(): LocalSnapshot | null {
   }
 }
 
+const PLAYBACK_SESSION_KEY = 'sonora_playback_session_v1';
+
+interface PlaybackSessionSnapshot {
+  currentTrack: Track;
+  positionSec: number;
+  durationSec: number;
+  contextTracks: Track[];
+  queue: Track[];
+  shuffle: boolean;
+  repeatMode: RepeatMode;
+  volume?: number;
+  muted?: boolean;
+  view?: ViewMode;
+  updatedAt: number;
+}
+
+function loadPlaybackSession(): PlaybackSessionSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(PLAYBACK_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PlaybackSessionSnapshot>;
+    if (!parsed?.currentTrack?.id || !parsed.currentTrack.title) return null;
+    if (isLegacyDemoTrackId(parsed.currentTrack.id)) return null;
+    const contextTracks = Array.isArray(parsed.contextTracks)
+      ? parsed.contextTracks.filter((t) => t && t.id && !isLegacyDemoTrackId(t.id)).slice(0, 250)
+      : [];
+    const queue = Array.isArray(parsed.queue)
+      ? parsed.queue.filter((t) => t && t.id && !isLegacyDemoTrackId(t.id)).slice(0, 60)
+      : [];
+    return {
+      currentTrack: parsed.currentTrack,
+      positionSec:
+        !parsed.currentTrack.isLive && Number.isFinite(parsed.positionSec)
+          ? Math.max(0, Number(parsed.positionSec))
+          : 0,
+      durationSec: parsed.currentTrack.isLive
+        ? 0
+        : Number.isFinite(parsed.durationSec) && Number(parsed.durationSec) > 0
+          ? Math.round(Number(parsed.durationSec))
+          : Math.max(10, Math.round((parsed.currentTrack.durationMs || 0) / 1000)),
+      contextTracks: contextTracks.length > 0 ? contextTracks : [parsed.currentTrack],
+      queue,
+      shuffle: Boolean(parsed.shuffle),
+      repeatMode:
+        parsed.repeatMode === 'one' || parsed.repeatMode === 'all' ? parsed.repeatMode : 'off',
+      volume:
+        typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+          ? Math.min(1, Math.max(0, parsed.volume))
+          : undefined,
+      muted: typeof parsed.muted === 'boolean' ? parsed.muted : undefined,
+      view: parsed.view,
+      updatedAt: Number(parsed.updatedAt || Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const initialSnapshot = useMemo(() => loadLocalSnapshot(), []);
+  const initialSession = useMemo(() => loadPlaybackSession(), []);
 
   const [tracksById, setTracksById] = useState<Record<string, Track>>(() => {
     const map: Record<string, Track> = {};
     for (const t of initialSnapshot?.customTracks ?? []) map[t.id] = t;
+    if (initialSession) {
+      map[initialSession.currentTrack.id] = initialSession.currentTrack;
+      for (const t of initialSession.contextTracks) {
+        if (!map[t.id]) map[t.id] = t;
+      }
+      for (const t of initialSession.queue) {
+        if (!map[t.id]) map[t.id] = t;
+      }
+    }
     return map;
   });
 
@@ -243,9 +311,23 @@ export default function App() {
     () => initialSnapshot?.recentContexts ?? [],
   );
 
-  // Navigation stack
-  const [navStack, setNavStack] = useState<ViewMode[]>([{ type: 'home' }]);
-  const [navIndex, setNavIndex] = useState(0);
+  // Navigation stack (restore last local playlist / favorites view when reopening Sonora)
+  const initialRestoredView = useMemo<ViewMode | null>(() => {
+    const v = initialSession?.view;
+    if (!v) return null;
+    if (v.type === 'favorites' || v.type === 'history') return v;
+    if (
+      v.type === 'playlist' &&
+      (initialSnapshot?.playlists ?? []).some((p) => p.id === v.playlistId)
+    ) {
+      return v;
+    }
+    return null;
+  }, [initialSession, initialSnapshot]);
+  const [navStack, setNavStack] = useState<ViewMode[]>(() =>
+    initialRestoredView ? [{ type: 'home' }, initialRestoredView] : [{ type: 'home' }],
+  );
+  const [navIndex, setNavIndex] = useState(() => (initialRestoredView ? 1 : 0));
   const currentView = navStack[navIndex] ?? { type: 'home' };
 
   const navigateTo = useCallback(
@@ -413,17 +495,23 @@ export default function App() {
   >({});
   const [loadingPodcastDetail, setLoadingPodcastDetail] = useState(false);
 
-  // Playback State
-  const [currentTrackId, setCurrentTrackId] = useState<string | null>(null);
+  // Playback State (initialized from last saved session so reopening resumes right where you left off)
+  const [currentTrackId, setCurrentTrackId] = useState<string | null>(
+    () => initialSession?.currentTrack.id ?? null,
+  );
   const [isPlaying, setIsPlaying] = useState(false);
-  const [positionSec, setPositionSec] = useState(0);
-  const [durationSec, setDurationSec] = useState(0);
-  const [volume, setVolume] = useState(0.78);
-  const [muted, setMuted] = useState(false);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
-  const [playbackContext, setPlaybackContext] = useState<Track[]>([]);
-  const [queue, setQueue] = useState<Track[]>([]);
+  const [positionSec, setPositionSec] = useState(() => initialSession?.positionSec ?? 0);
+  const [durationSec, setDurationSec] = useState(() => initialSession?.durationSec ?? 0);
+  const [volume, setVolume] = useState(() => initialSession?.volume ?? 0.78);
+  const [muted, setMuted] = useState(() => initialSession?.muted ?? false);
+  const [shuffle, setShuffle] = useState(() => initialSession?.shuffle ?? false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(
+    () => initialSession?.repeatMode ?? 'off',
+  );
+  const [playbackContext, setPlaybackContext] = useState<Track[]>(
+    () => initialSession?.contextTracks ?? [],
+  );
+  const [queue, setQueue] = useState<Track[]>(() => initialSession?.queue ?? []);
   const [audioQuality, setAudioQuality] = useState<AudioQuality>('high');
   const [sleepMinutesLeft, setSleepMinutesLeft] = useState<number | null>(null);
 
@@ -622,6 +710,142 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [lyricsOffsetByTrackId]);
+
+  // Persist last playback session (track, position, playlist/context, queue, view) so reopening resumes where you stopped
+  const lastSessionSaveRef = useRef(0);
+  const sessionSnapshotRef = useRef<{
+    currentTrack: Track | null;
+    positionSec: number;
+    durationSec: number;
+    playbackContext: Track[];
+    queue: Track[];
+    shuffle: boolean;
+    repeatMode: RepeatMode;
+    volume: number;
+    muted: boolean;
+    view: ViewMode;
+  }>({
+    currentTrack: null,
+    positionSec: 0,
+    durationSec: 0,
+    playbackContext: [],
+    queue: [],
+    shuffle: false,
+    repeatMode: 'off',
+    volume: 0.78,
+    muted: false,
+    view: { type: 'home' },
+  });
+  sessionSnapshotRef.current = {
+    currentTrack: currentTrackId ? tracksById[currentTrackId] ?? null : null,
+    positionSec,
+    durationSec,
+    playbackContext,
+    queue,
+    shuffle,
+    repeatMode,
+    volume,
+    muted,
+    view: currentView,
+  };
+
+  const persistPlaybackSession = useCallback(() => {
+    try {
+      const snap = sessionSnapshotRef.current;
+      if (!snap.currentTrack) return;
+      // Slice context up to 250 tracks centered around the active track to stay safely within localStorage limits
+      let contextSlice = snap.playbackContext;
+      if (contextSlice.length > 250) {
+        const idx = contextSlice.findIndex((t) => t.id === snap.currentTrack?.id);
+        const start = idx >= 0 ? Math.max(0, Math.min(idx - 100, contextSlice.length - 250)) : 0;
+        contextSlice = contextSlice.slice(start, start + 250);
+      }
+      const payload: PlaybackSessionSnapshot = {
+        currentTrack: snap.currentTrack,
+        positionSec: snap.currentTrack.isLive ? 0 : Math.max(0, snap.positionSec),
+        durationSec: snap.currentTrack.isLive ? 0 : Math.max(0, snap.durationSec),
+        contextTracks: contextSlice,
+        queue: snap.queue.slice(0, 60),
+        shuffle: snap.shuffle,
+        repeatMode: snap.repeatMode,
+        volume: snap.volume,
+        muted: snap.muted,
+        view:
+          snap.view.type === 'playlist' ||
+          snap.view.type === 'favorites' ||
+          snap.view.type === 'history' ||
+          snap.view.type === 'home'
+            ? snap.view
+            : undefined,
+        updatedAt: Date.now(),
+      };
+      window.localStorage.setItem(PLAYBACK_SESSION_KEY, JSON.stringify(payload));
+      lastSessionSaveRef.current = Date.now();
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  // Save immediately when track/context/queue/mode/view/pause changes
+  useEffect(() => {
+    persistPlaybackSession();
+  }, [
+    currentTrackId,
+    isPlaying,
+    playbackContext,
+    queue,
+    shuffle,
+    repeatMode,
+    volume,
+    muted,
+    currentView,
+    persistPlaybackSession,
+  ]);
+
+  // Save position every ~4s while playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (Date.now() - lastSessionSaveRef.current >= 4000) {
+      persistPlaybackSession();
+    }
+  }, [isPlaying, positionSec, persistPlaybackSession]);
+
+  // Flush session right before app is backgrounded or closed
+  useEffect(() => {
+    const flush = () => persistPlaybackSession();
+    const onVis = () => {
+      if (document.hidden) persistPlaybackSession();
+    };
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [persistPlaybackSession]);
+
+  // Restore volume/muted and pre-warm the restored song + next tracks on launch
+  useEffect(() => {
+    if (!initialSession) return;
+    if (typeof initialSession.volume === 'number') {
+      audioEngine.setVolume(initialSession.volume);
+    }
+    if (typeof initialSession.muted === 'boolean') {
+      audioEngine.setMuted(initialSession.muted);
+    }
+    const idx = initialSession.contextTracks.findIndex(
+      (t) => t.id === initialSession.currentTrack.id,
+    );
+    const ordered: Track[] = [initialSession.currentTrack];
+    if (idx >= 0) {
+      ordered.push(...initialSession.contextTracks.slice(idx + 1, idx + 20));
+    } else {
+      ordered.push(...initialSession.contextTracks.slice(0, 19));
+    }
+    audioEngine.prewarmTracks(ordered, { front: true, limit: 20, warmStreamsCount: 8 });
+  }, [initialSession]);
 
   // Sleep timer countdown
   useEffect(() => {
@@ -1549,6 +1773,7 @@ export default function App() {
         }),
       );
       showToast(`Añadida a la playlist`);
+      audioEngine.prewarmTracks([track], { front: true, limit: 1, warmStreamsCount: 1 });
       if (fbUser) {
         void saveTrackToFirestore(fbUser.uid, track, favoriteSet.has(track.id));
         if (updatedPl) void savePlaylistToFirestore(fbUser.uid, updatedPl);
@@ -1792,6 +2017,11 @@ export default function App() {
       if (normalizedPlaylists.length > 0) summaryParts.push(`${normalizedPlaylists.length} listas`);
       if (likedTracks.length > 0) summaryParts.push(`${likedTracks.length} favoritos`);
       if (cleanImportedArtists.length > 0) summaryParts.push(`${cleanImportedArtists.length} artistas`);
+      // Pre-resolve imported songs calmly in background so playback starts much faster
+      const toPrewarm = [...allTracks, ...likedTracks];
+      if (toPrewarm.length > 0) {
+        audioEngine.prewarmTracks(toPrewarm, { front: true, limit: 60, warmStreamsCount: 12 });
+      }
       showToast(
         `Biblioteca actualizada: ${summaryParts.join(', ') || 'sin cambios'} añadidos.`,
       );
@@ -2073,6 +2303,23 @@ export default function App() {
         t.album.toLowerCase().includes(q),
     );
   }, [activePlaylist, tracksById, playlistFilterText]);
+
+  // Pre-resolve tracks in background when opening a playlist or favorites list
+  useEffect(() => {
+    if (currentView.type === 'playlist' && activePlaylistTracks.length > 0) {
+      audioEngine.prewarmTracks(activePlaylistTracks, {
+        front: true,
+        limit: 50,
+        warmStreamsCount: 12,
+      });
+    } else if (currentView.type === 'favorites' && favoriteTracks.length > 0) {
+      audioEngine.prewarmTracks(favoriteTracks, {
+        front: true,
+        limit: 40,
+        warmStreamsCount: 10,
+      });
+    }
+  }, [currentView, activePlaylistTracks, favoriteTracks]);
 
   const upcomingContext = useMemo(() => {
     const idx = playbackContext.findIndex((t) => t.id === currentTrackId);
