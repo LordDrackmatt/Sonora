@@ -624,6 +624,7 @@ class SonoraAudioEngine {
             videoIds: fallbackIds,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined,
             mode: 'full',
           });
@@ -965,6 +966,7 @@ class SonoraAudioEngine {
             videoIds: candidateIds,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: track.durationMs > 0 ? Math.round(track.durationMs / 1000) : undefined,
             mode: 'full',
           })
@@ -1328,7 +1330,7 @@ class SonoraAudioEngine {
   }
 
   private getFullTrackCacheKey(track: Track): string {
-    return `${track.id}::${track.title.toLowerCase()}::${track.artist.toLowerCase()}`;
+    return `${track.id}::${track.title.toLowerCase()}::${track.artist.toLowerCase()}::${(track.album || '').toLowerCase()}`;
   }
 
   private resolveFullTrackIds(track: Track): Promise<string[]> {
@@ -1349,7 +1351,7 @@ class SonoraAudioEngine {
     if (inflight) return inflight;
 
     const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-    const req = fetchFullTrackVideoIds(track.title, track.artist, expectedDur)
+    const req = fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album)
       .then((ids) => {
         if (ids.length > 0) {
           this.fullTrackCache.set(key, ids);
@@ -1391,6 +1393,7 @@ class SonoraAudioEngine {
       track.artist,
       expectedDur,
       track.previewUrl,
+      track.album,
     )
       .then((status) => {
         const entry = { ...status, videoIds: ids };
@@ -1609,7 +1612,7 @@ class SonoraAudioEngine {
     ) {
       this.ytAltSearchedGen = gen;
       const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-      void fetchFullTrackVideoIds(track.title, track.artist, expectedDur).then((altIds) => {
+      void fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album).then((altIds) => {
         if (this.playGeneration !== gen || !this.isPlaying || !this.usingYouTubeStream || !this.ytPlayer) {
           return;
         }
@@ -1642,6 +1645,7 @@ class SonoraAudioEngine {
             videoIds: this.ytCandidates,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: expectedDur,
             mode: 'full',
           });
@@ -1826,7 +1830,7 @@ class SonoraAudioEngine {
       }
 
       // Run SoundCloud/Audius immediately in parallel with YouTube search so next track is ALWAYS full-length and fast
-      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur);
+      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur, false, track.album);
       const ytIdsPromise = this.resolveFullTrackIds(track);
       let queuedFull = false;
 
@@ -1935,7 +1939,7 @@ class SonoraAudioEngine {
       if (existing && Date.now() - existing.ts < 20 * 60 * 1000 && existing.candidates.length > 0) {
         return;
       }
-      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur);
+      const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur, false, track.album);
       void altPromise
         .then((cands) => {
           if (cands.length > 0) {
@@ -2078,6 +2082,7 @@ class SonoraAudioEngine {
                 videoIds: prefetched.videoIds,
                 title: track.title,
                 artist: track.artist,
+                album: track.album,
                 durationSec: expectedDur,
                 mode: 'full',
               });
@@ -2105,6 +2110,7 @@ class SonoraAudioEngine {
                 videoIds: cachedIds,
                 title: track.title,
                 artist: track.artist,
+                album: track.album,
                 durationSec: expectedDur,
                 mode: 'full',
               })
@@ -2123,6 +2129,7 @@ class SonoraAudioEngine {
             videoIds: cachedIds,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: expectedDur,
             mode: 'full',
           });
@@ -2191,6 +2198,8 @@ class SonoraAudioEngine {
           track.title,
           track.artist,
           expectedDur,
+          false,
+          track.album,
         );
         let resolvedVideoIds: string[] = [];
         const ytCandidatesPromise = videoIdsPromise.then(async (ids) => {
@@ -2331,6 +2340,7 @@ class SonoraAudioEngine {
             videoIds,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: expectedDur,
             mode: 'full',
           });
@@ -2376,6 +2386,7 @@ class SonoraAudioEngine {
             videoIds: fastWinner.st.videoIds,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: expectedDur,
             mode: 'full',
           });
@@ -2394,6 +2405,7 @@ class SonoraAudioEngine {
               videoIds,
               title: track.title,
               artist: track.artist,
+              album: track.album,
               durationSec: expectedDur,
               mode: 'full',
             })
@@ -2431,6 +2443,7 @@ class SonoraAudioEngine {
               videoIds,
               title: track.title,
               artist: track.artist,
+              album: track.album,
               durationSec: expectedDur,
               mode: 'full',
             });
@@ -2451,6 +2464,7 @@ class SonoraAudioEngine {
               videoIds,
               title: track.title,
               artist: track.artist,
+              album: track.album,
               durationSec: expectedDur,
               mode: 'full',
             });
@@ -2623,6 +2637,7 @@ class SonoraAudioEngine {
           videoIds: ids,
           title: track.title,
           artist: track.artist,
+          album: track.album,
           durationSec: expectedDur,
           mode: 'full',
         })
@@ -2662,6 +2677,7 @@ class SonoraAudioEngine {
             videoIds: this.ytResumeCandidates,
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec: expectedDur,
             mode: 'full',
           });
