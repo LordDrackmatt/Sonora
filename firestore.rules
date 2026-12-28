@@ -50,7 +50,7 @@ service cloud.firestore {
         && data.source is string && data.source in ['local', 'spotify']
         && (!('spotifyId' in data) || (data.spotifyId is string && data.spotifyId.size() <= 128))
         && (!('spotifyOwner' in data) || (data.spotifyOwner is string && data.spotifyOwner.size() <= 120))
-        && data.trackIds is list && data.trackIds.size() <= 200
+        && data.trackIds is list && data.trackIds.size() <= 2000
         && (data.trackIds.size() == 0 || (data.trackIds[0] is string && data.trackIds[0].size() >= 1 && data.trackIds[0].size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

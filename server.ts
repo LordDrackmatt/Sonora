@@ -146,6 +146,155 @@ async function fetchPublicEmbedPlaylist(playlistId: string): Promise<NormalizedP
   }
 }
 
+const SPOTIFY_PATHFINDER_PLAYLIST_HASH =
+  'b39f62e9b566aa849b1780927de1450f47e02c54abf1e66e513f96e849591e41';
+
+interface ServerSpotifyPathfinderPlaylistResponse {
+  data?: {
+    playlistV2?: {
+      name?: string;
+      description?: string;
+      ownerV2?: { data?: { name?: string } };
+      images?: { items?: Array<{ sources?: Array<{ url?: string; width?: number }> }> };
+      content?: {
+        totalCount?: number;
+        items?: Array<{
+          itemV2?: {
+            data?: {
+              __typename?: string;
+              uri?: string;
+              name?: string;
+              trackDuration?: { totalMilliseconds?: number };
+              albumOfTrack?: {
+                name?: string;
+                coverArt?: { sources?: Array<{ url?: string; width?: number }> };
+              };
+              artists?: { items?: Array<{ profile?: { name?: string } }> };
+            };
+          };
+        }>;
+      };
+    };
+  };
+}
+
+async function fetchFullSpotifyPlaylist(playlistId: string): Promise<NormalizedPlaylist | null> {
+  if (!/^[a-zA-Z0-9]{10,40}$/.test(playlistId)) return null;
+  const token = await getServerSpotifyAnonymousToken();
+  if (token) {
+    try {
+      const fetchPage = async (
+        offset: number,
+      ): Promise<ServerSpotifyPathfinderPlaylistResponse | null> => {
+        const resp = await fetch('https://api-partner.spotify.com/pathfinder/v1/query', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'app-platform': 'WebPlayer',
+            'User-Agent': 'Mozilla/5.0 (compatible; SonoraMusicPlayer/1.0)',
+          },
+          body: JSON.stringify({
+            variables: { uri: `spotify:playlist:${playlistId}`, offset, limit: 100 },
+            operationName: 'fetchPlaylist',
+            extensions: {
+              persistedQuery: {
+                version: 1,
+                sha256Hash: SPOTIFY_PATHFINDER_PLAYLIST_HASH,
+              },
+            },
+          }),
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!resp.ok) return null;
+        return (await resp.json()) as ServerSpotifyPathfinderPlaylistResponse;
+      };
+
+      const first = await fetchPage(0);
+      const pl = first?.data?.playlistV2;
+      if (pl?.name && pl.content) {
+        const total = Math.min(2000, Math.max(0, Number(pl.content.totalCount || 0)));
+        const allItems = [...(pl.content.items ?? [])];
+        const offsets: number[] = [];
+        for (let off = 100; off < total; off += 100) {
+          offsets.push(off);
+        }
+        for (let i = 0; i < offsets.length; i += 4) {
+          const pages = await Promise.all(offsets.slice(i, i + 4).map((o) => fetchPage(o)));
+          for (const p of pages) {
+            const items = p?.data?.playlistV2?.content?.items;
+            if (Array.isArray(items)) allItems.push(...items);
+          }
+        }
+
+        const plCover =
+          pl.images?.items?.[0]?.sources?.[0]?.url ||
+          '/src/assets/images/cover_urban_pulse_1797270673507.jpg';
+        const seenIds = new Set<string>();
+        const tracks: NormalizedTrack[] = [];
+        allItems.forEach((entry, idx) => {
+          const d = entry?.itemV2?.data;
+          if (!d?.name) return;
+          if (d.__typename && d.__typename !== 'Track') return;
+          const artistNames = (d.artists?.items ?? [])
+            .map((a) => a.profile?.name?.trim() || '')
+            .filter(Boolean);
+          const artist = artistNames.join(', ') || 'Artista de Spotify';
+          const albumName = d.albumOfTrack?.name?.trim() || pl.name || 'Spotify';
+          const coverSources = d.albumOfTrack?.coverArt?.sources ?? [];
+          const bestCover =
+            coverSources.find((s) => (s.width || 0) >= 300 && s.url)?.url ||
+            coverSources[0]?.url ||
+            plCover;
+          const uriPart = d.uri?.split(':').pop() || `${playlistId}_${idx}`;
+          let safeTrackId = sanitizeSafeId(uriPart, 'sp_tr');
+          if (seenIds.has(safeTrackId)) {
+            safeTrackId = sanitizeSafeId(`${uriPart}_${idx}`, 'sp_tr');
+          }
+          seenIds.add(safeTrackId);
+          const { bpm, keyIndex } = deterministicAudioSeed(`${d.name}:${artist}`);
+          const track: NormalizedTrack = {
+            id: safeTrackId,
+            title: d.name.slice(0, 200),
+            artist: artist.slice(0, 200),
+            album: albumName.slice(0, 200),
+            durationMs: Math.min(
+              3600000,
+              Math.max(1000, d.trackDuration?.totalMilliseconds ?? 190000),
+            ),
+            coverUrl: bestCover.slice(0, 500),
+            genre: 'Spotify',
+            source: 'spotify',
+            bpm,
+            keyIndex,
+          };
+          if (d.uri) track.spotifyUri = d.uri.slice(0, 200);
+          tracks.push(track);
+        });
+
+        if (tracks.length > 0) {
+          const owner = pl.ownerV2?.data?.name?.trim() || 'Spotify';
+          return {
+            id: sanitizeSafeId(playlistId, 'sp_pl'),
+            spotifyId: playlistId,
+            name: pl.name.slice(0, 140),
+            description: (
+              pl.description || `Lista importada de Spotify (${tracks.length} canciones)`
+            ).slice(0, 500),
+            coverUrl: plCover.slice(0, 500),
+            spotifyOwner: owner.slice(0, 120),
+            source: 'spotify',
+            tracks,
+          };
+        }
+      }
+    } catch {
+      // Fall back to embed HTML
+    }
+  }
+  return fetchPublicEmbedPlaylist(playlistId);
+}
+
 let cachedServerSpotifyToken: { token: string; ts: number } | null = null;
 
 async function getServerSpotifyAnonymousToken(): Promise<string | null> {
@@ -2393,9 +2542,11 @@ app.post('/api/import/spotify', async (req, res) => {
 
   try {
     const importedPlaylists: NormalizedPlaylist[] = [];
-    const plIdList = Array.from(playlistIds).slice(0, 50);
-    for (let i = 0; i < plIdList.length; i += 6) {
-      const batch = await Promise.all(plIdList.slice(i, i + 6).map((id) => fetchPublicEmbedPlaylist(id)));
+    const plIdList = Array.from(playlistIds).slice(0, 100);
+    for (let i = 0; i < plIdList.length; i += 4) {
+      const batch = await Promise.all(
+        plIdList.slice(i, i + 4).map((id) => fetchFullSpotifyPlaylist(id)),
+      );
       for (const pl of batch) {
         if (pl) importedPlaylists.push(pl);
       }
@@ -3797,10 +3948,32 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
   }
 }
 
+const GENERIC_SERVER_ALBUM_NAMES = new Set([
+  '',
+  'spotify',
+  'mis favoritos',
+  'biblioteca importada',
+  'importada',
+  'lista importada',
+  'sencillo',
+  'single',
+  'unknown',
+  'desconocido',
+]);
+
+function cleanExpectedServerAlbum(rawAlbum?: string): string {
+  if (!rawAlbum) return '';
+  const cleaned = cleanLyricsTrackTitle(rawAlbum) || rawAlbum;
+  const norm = normalizeMatchKey(cleaned);
+  if (!norm || GENERIC_SERVER_ALBUM_NAMES.has(norm) || norm.length < 2) return '';
+  return cleaned.trim();
+}
+
 // Resolve full-length playable track IDs via YouTube Music / YouTube search
 app.get('/api/catalog/full-track', async (req, res) => {
   const rawTitle = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
   const rawArtist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const rawAlbum = typeof req.query['album'] === 'string' ? req.query['album'].trim().slice(0, 160) : '';
   const durationSecRaw = Number(req.query['durationSec'] || 0);
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : 0;
 
@@ -3812,11 +3985,13 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const primaryArtist =
     rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
   const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle;
-  const normWantRaw = normalizeClassificationText(rawTitle);
+  const cleanAlbum = cleanExpectedServerAlbum(rawAlbum);
+  const targetAlbumNorm = normalizeMatchKey(cleanAlbum);
+  const normWantRaw = normalizeClassificationText(`${rawTitle} ${rawAlbum}`);
   const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|mtv\s+unplugged|tiny\s+desk|bootleg|acustico|acustica|acoustic|sesion|sesiones|session|sessions|kexp|bbc\s+sessions?)\b/i.test(
     normWantRaw,
   );
-  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${targetAlbumNorm}::${
     expectedDuration > 0 ? Math.round(expectedDuration / 10) : 0
   }::${wantLive ? 'live' : 'studio'}`;
 
@@ -3836,14 +4011,22 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b/;
   const LIVE_CHANNEL_RE =
     /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|live\s+at|concierto|festival|bootleg|soundboard)\b/i;
-  const isLiveVideoCandidate = (titleText: string, channelText: string): boolean => {
+  const ALT_BAD_RE =
+    /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
+  const COMPILATION_ALBUM_RE =
+    /\b(greatest\s+hits|best\s+of|anthology|essential|ultimate\s+collection|soundtrack|bso|ost|decades\s+of|hits\s+of)\b/i;
+
+  const isLiveVideoCandidate = (titleText: string, channelText: string, albumText = ''): boolean => {
     const nt = normalizeClassificationText(titleText || '');
     const nc = normalizeClassificationText(channelText || '');
+    const na = normalizeClassificationText(albumText || '');
     return (
       LIVE_TITLE_RE.test(nt) ||
       LIVE_CHANNEL_RE.test(nc) ||
+      LIVE_TITLE_RE.test(na) ||
       LIVE_DATE_RE.test(titleText || '') ||
-      LIVE_DATE_RE.test(channelText || '')
+      LIVE_DATE_RE.test(channelText || '') ||
+      LIVE_DATE_RE.test(albumText || '')
     );
   };
 
@@ -3851,6 +4034,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
     videoId: string;
     title: string;
     channel: string;
+    album?: string;
     durationSec?: number;
     isMusicShelf: boolean;
     isLive: boolean;
@@ -3860,39 +4044,50 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const scoreCandidate = (cand: Omit<CandidateVideo, 'score' | 'isLive'>): number => {
     let score = cand.isMusicShelf ? 30 : 10;
     const rawCandTitle = cand.title || '';
+    const rawCandAlbum = cand.album || '';
     const normCandFull = normalizeClassificationText(rawCandTitle);
+    const normCandAlbum = normalizeClassificationText(rawCandAlbum);
     const cleanCandNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle);
     const candTitleNorm = normalizeMatchKey(rawCandTitle);
     const candChannelNorm = normalizeMatchKey(cand.channel || '');
-    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '');
+    const candAlbumNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandAlbum) || rawCandAlbum);
+    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '', rawCandAlbum);
 
     if (
       !wantAltAudio &&
-      /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i.test(
-        `${normCandFull} ${normalizeClassificationText(cand.channel || '')}`,
+      ALT_BAD_RE.test(
+        `${normCandFull} ${normalizeClassificationText(cand.channel || '')} ${normCandAlbum}`,
       )
     ) {
-      score -= 240;
+      score -= 260;
     }
     if (/\bu\/[a-z0-9_-]+/i.test(rawCandTitle) || /\bu\/[a-z0-9_-]+/i.test(cand.channel || '')) {
-      score -= 240;
+      score -= 260;
     }
-    if (!wantRemix && /\b(remix|rmx|hardcore mix|dj mix|mashup|bootleg|rework|flip|edit|mixtape)\b/i.test(normCandFull)) {
-      score -= 200;
+    if (
+      !wantRemix &&
+      /\b(remix|rmx|dnb|drum\s+(?:and\s+)?bass|dubstep|trance|hardcore\s+mix|dj\s+mix|club\s+mix|extended\s+mix|extended|mashup|mash\s+up|bootleg|rework|flip|edit|mixtape)\b/i.test(
+        `${normCandFull} ${normCandAlbum}`,
+      )
+    ) {
+      score -= 220;
+    }
+    if (!/\s[x×]\s|\bvs\.?\b/i.test(rawTitle) && /\s[x×]\s|\bvs\.?\b/i.test(rawCandTitle)) {
+      score -= 180;
     }
     if (!wantLive && candIsLive) {
-      score -= 240;
+      score -= 260;
     }
     if (wantLive && candIsLive) {
       score += 30;
     }
 
     if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
-      score += 48;
+      score += 56;
     } else if (isStrictServerTrackTitleMatch(cleanTitle, rawCandTitle, primaryArtist).matched) {
-      score += 36;
+      score += 42;
     } else {
-      score -= 160;
+      score -= 180;
     }
 
     if (targetArtistNorm) {
@@ -3901,23 +4096,45 @@ app.get('/api/catalog/full-track', async (req, res) => {
         candChannelNorm.includes(targetArtistNorm) ||
         candTitleNorm.includes(targetArtistNorm)
       ) {
-        score += 42;
+        score += 46;
       } else {
-        score -= 12;
+        score -= 140;
       }
       if (candChannelNorm.endsWith('topic') || candChannelNorm.includes(`${targetArtistNorm} topic`)) {
-        score += 12;
+        score += 55;
+      }
+      if (cand.isMusicShelf && (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm)) {
+        score += 22;
+      }
+      if (/\b(official audio|audio oficial|topic)\b/i.test(normCandFull)) {
+        score += 14;
+      }
+    }
+
+    if (targetAlbumNorm && candAlbumNorm) {
+      if (
+        candAlbumNorm === targetAlbumNorm ||
+        candAlbumNorm.includes(targetAlbumNorm) ||
+        targetAlbumNorm.includes(candAlbumNorm)
+      ) {
+        score += 60;
+      } else if (
+        COMPILATION_ALBUM_RE.test(normCandAlbum) &&
+        !COMPILATION_ALBUM_RE.test(normalizeClassificationText(cleanAlbum))
+      ) {
+        score -= 60;
       }
     }
 
     if (cand.durationSec) {
-      if (cand.durationSec < 45) {
-        score -= 70;
+      if (cand.durationSec < 50 && (!expectedDuration || expectedDuration >= 50)) {
+        score -= 200;
       } else if (expectedDuration > 45) {
         const diff = Math.abs(cand.durationSec - expectedDuration);
-        if (diff <= 8) score += 32;
-        else if (diff <= 20) score += 18;
-        else if (diff > 90) score -= 32;
+        if (diff <= 5) score += 44;
+        else if (diff <= 10) score += 26;
+        else if (diff <= 18) score += 4;
+        else score -= 110;
       } else if (cand.durationSec > 90 && cand.durationSec < 540) {
         score += 10;
       }
@@ -3928,10 +4145,10 @@ app.get('/api/catalog/full-track', async (req, res) => {
 
   try {
     const candidatesById = new Map<string, CandidateVideo>();
-    const searchQuery = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const baseQuery = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const searchQuery = cleanAlbum ? `${baseQuery} ${cleanAlbum}` : baseQuery;
 
-    // 1. Primary: YouTube Music Songs search
-    try {
+    const runYtmQuery = async (q: string) => {
       const ytmResp = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
         method: 'POST',
         headers: {
@@ -3949,67 +4166,83 @@ app.get('/api/catalog/full-track', async (req, res) => {
               gl: 'ES',
             },
           },
-          query: searchQuery,
+          query: q,
           params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
         }),
         signal: AbortSignal.timeout(3000),
       });
-      if (ytmResp.ok) {
-        const ytmJson = (await ytmResp.json()) as {
-          contents?: {
-            tabbedSearchResultsRenderer?: {
-              tabs?: Array<{
-                tabRenderer?: {
-                  content?: {
-                    sectionListRenderer?: {
-                      contents?: Array<{
-                        musicShelfRenderer?: {
-                          contents?: Array<{
-                            musicResponsiveListItemRenderer?: {
-                              playlistItemData?: { videoId?: string };
-                              flexColumns?: Array<{
-                                musicResponsiveListItemFlexColumnRenderer?: {
-                                  text?: { runs?: Array<{ text?: string }> };
-                                };
-                              }>;
-                            };
-                          }>;
-                        };
-                      }>;
-                    };
+      if (!ytmResp.ok) return;
+      const ytmJson = (await ytmResp.json()) as {
+        contents?: {
+          tabbedSearchResultsRenderer?: {
+            tabs?: Array<{
+              tabRenderer?: {
+                content?: {
+                  sectionListRenderer?: {
+                    contents?: Array<{
+                      musicShelfRenderer?: {
+                        contents?: Array<{
+                          musicResponsiveListItemRenderer?: {
+                            playlistItemData?: { videoId?: string };
+                            flexColumns?: Array<{
+                              musicResponsiveListItemFlexColumnRenderer?: {
+                                text?: { runs?: Array<{ text?: string }> };
+                              };
+                            }>;
+                          };
+                        }>;
+                      };
+                    }>;
                   };
                 };
-              }>;
-            };
+              };
+            }>;
           };
         };
-        const sections =
-          ytmJson.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content
-            ?.sectionListRenderer?.contents ?? [];
-        const shelfItems = sections.flatMap((s) => s.musicShelfRenderer?.contents ?? []);
-        for (const item of shelfItems.slice(0, 8)) {
-          const r = item.musicResponsiveListItemRenderer;
-          const vid = r?.playlistItemData?.videoId;
-          if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid)) continue;
-          const flex = r?.flexColumns ?? [];
-          const title = (flex[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
-            .map((x) => x.text || '')
-            .join('');
-          const metaParts = (flex[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
-            .map((x) => x.text || '')
-            .join('')
-            .split('•')
-            .map((p) => p.trim());
-          const channel = metaParts[0] || '';
-          const durText = metaParts.find((p) => /^\d+(?::\d{2}){1,2}$/.test(p));
-          const durationSec = parseDurationTextToSec(durText);
-          const base = { videoId: vid, title, channel, durationSec, isMusicShelf: true };
-          candidatesById.set(vid, {
-            ...base,
-            isLive: isLiveVideoCandidate(title, channel),
-            score: scoreCandidate(base),
-          });
-        }
+      };
+      const sections =
+        ytmJson.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+          ?.sectionListRenderer?.contents ?? [];
+      const shelfItems = sections.flatMap((s) => s.musicShelfRenderer?.contents ?? []);
+      for (const item of shelfItems.slice(0, 8)) {
+        const r = item.musicResponsiveListItemRenderer;
+        const vid = r?.playlistItemData?.videoId;
+        if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid)) continue;
+        const flex = r?.flexColumns ?? [];
+        const title = (flex[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
+          .map((x) => x.text || '')
+          .join('');
+        const metaParts = (flex[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
+          .map((x) => x.text || '')
+          .join('')
+          .split('•')
+          .map((p) => p.trim());
+        const channel = metaParts[0] || '';
+        const durText = metaParts.find((p) => /^\d+(?::\d{2}){1,2}$/.test(p));
+        const albumPart =
+          metaParts.length >= 2 &&
+          metaParts[1] &&
+          metaParts[1] !== durText &&
+          !/reproducciones|views/i.test(metaParts[1])
+            ? metaParts[1]
+            : '';
+        const durationSec = parseDurationTextToSec(durText);
+        const base = { videoId: vid, title, channel, album: albumPart, durationSec, isMusicShelf: true };
+        candidatesById.set(vid, {
+          ...base,
+          isLive: isLiveVideoCandidate(title, channel, albumPart),
+          score: scoreCandidate(base),
+        });
+      }
+    };
+
+    // 1. Primary: YouTube Music Songs search (with album fallback to base query if empty)
+    let hadAlbumFallback = false;
+    try {
+      await runYtmQuery(searchQuery);
+      if (candidatesById.size === 0 && cleanAlbum) {
+        hadAlbumFallback = true;
+        await runYtmQuery(baseQuery);
       }
     } catch {
       // Fallback to standard YouTube search below
@@ -4022,9 +4255,10 @@ app.get('/api/catalog/full-track', async (req, res) => {
 
     // 2. Fallback: standard YouTube search if YTM found nothing strong
     if (candidatesById.size === 0 || bestYtmScore < 55) {
+      const effectiveQuery = hadAlbumFallback ? baseQuery : searchQuery;
       try {
         const ytHtml = await fetch(
-          `https://www.youtube.com/results?search_query=${encodeURIComponent(`${searchQuery} audio`)}`,
+          `https://www.youtube.com/results?search_query=${encodeURIComponent(`${effectiveQuery} audio`)}`,
           {
             headers: {
               'User-Agent':
@@ -4725,16 +4959,15 @@ async function resolveServerSoundCloud(
   title: string,
   artist: string,
   expectedDurationSec?: number,
+  album?: string,
 ): Promise<ResolvedServerStream[]> {
   if (!title.trim()) return [];
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const cleanAlbum = cleanExpectedServerAlbum(album);
+  const wantAlbumNorm = normalizeMatchKey(cleanAlbum);
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
-  const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|tiny\s+desk|bootleg|acustico|acoustic|sesion|session)\b/i.test(
-    normalizeClassificationText(title),
-  );
   const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
-  const wantTitleNorm = normalizeMatchKey(cleanTitle);
   const wantArtistNorm = normalizeMatchKey(primaryArtist);
 
   type ScItem = {
@@ -4744,7 +4977,7 @@ async function resolveServerSoundCloud(
     policy?: string;
     tag_list?: string;
     user?: { username?: string };
-    publisher_metadata?: { artist?: string };
+    publisher_metadata?: { artist?: string; album_title?: string };
     media?: {
       transcodings?: Array<{
         url?: string;
@@ -4760,6 +4993,12 @@ async function resolveServerSoundCloud(
       if (!item.title || item.policy === 'SNIP' || durMs < 60000 || durMs > 540000) continue;
       if (hasServerUnwantedVariant(title, item.title)) continue;
       if (item.user?.username && hasServerUnwantedVariant(title, item.user.username)) continue;
+      if (
+        item.publisher_metadata?.album_title &&
+        hasServerUnwantedVariant(`${title} ${cleanAlbum}`, item.publisher_metadata.album_title)
+      ) {
+        continue;
+      }
       if (item.tag_list && hasServerUnwantedTagVariant(title, item.tag_list)) {
         continue;
       }
@@ -4770,6 +5009,11 @@ async function resolveServerSoundCloud(
 
       const userRaw = item.user?.username || '';
       const pubRaw = item.publisher_metadata?.artist || '';
+      const pubAlbumNorm = normalizeMatchKey(
+        cleanLyricsTrackTitle(item.publisher_metadata?.album_title || '') ||
+          item.publisher_metadata?.album_title ||
+          '',
+      );
       const userNorm = normalizeMatchKey(userRaw);
       const pubNorm = normalizeMatchKey(pubRaw);
       if (
@@ -4832,6 +5076,15 @@ async function resolveServerSoundCloud(
       }
       if (pubNorm && wantArtistNorm && pubNorm === wantArtistNorm) score += 26;
       else if (pubNorm && wantArtistNorm && pubNorm.includes(wantArtistNorm)) score += 16;
+      if (
+        wantAlbumNorm &&
+        pubAlbumNorm &&
+        (pubAlbumNorm === wantAlbumNorm ||
+          pubAlbumNorm.includes(wantAlbumNorm) ||
+          wantAlbumNorm.includes(pubAlbumNorm))
+      ) {
+        score += 30;
+      }
       if (chosen.format?.protocol === 'progressive') score += 8;
       if (expectedDurationSec && expectedDurationSec > 60) {
         if (durDiffSec <= 3) score += 30;
@@ -5334,15 +5587,16 @@ async function resolveServerFullAudio(
   title: string,
   artist: string,
   expectedDurationSec?: number,
-  options?: { downloadableOnly?: boolean },
+  options?: { downloadableOnly?: boolean; album?: string },
 ): Promise<ResolvedServerStream | null> {
   if (!title.trim()) return null;
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const cleanAlbumNorm = normalizeMatchKey(cleanExpectedServerAlbum(options?.album));
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
-  const wantLive = isServerWantLive(title);
+  const wantLive = isServerWantLive(`${title} ${options?.album || ''}`);
   const dlFlag = options?.downloadableOnly ? 'dl' : 'play';
-  const cacheKey = `${dlFlag}::${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  const cacheKey = `${dlFlag}::${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${cleanAlbumNorm}::${wantLive ? 'live' : 'studio'}`;
   const cached = resolvedServerStreamCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
     return cached;
@@ -5364,7 +5618,7 @@ async function resolveServerFullAudio(
     const [iaList, audList, scList, ptList, bcList, fwList, wmList] = await Promise.all([
       resolveServerInternetArchive(title, artist, expectedDurationSec),
       resolveServerAudius(title, artist, expectedDurationSec),
-      resolveServerSoundCloud(title, artist, expectedDurationSec),
+      resolveServerSoundCloud(title, artist, expectedDurationSec, options?.album),
       resolveServerPeerTube(title, artist, expectedDurationSec),
       resolveServerBandcamp(title, artist, expectedDurationSec),
       resolveServerFunkwhale(title, artist, expectedDurationSec),
@@ -5381,7 +5635,7 @@ async function resolveServerFullAudio(
 
   // Tier 1 (fast playback): return IMMEDIATELY on first Audius or SoundCloud studio match (0ms stall!)
   const audPromise = resolveServerAudius(title, artist, expectedDurationSec);
-  const scPromise = resolveServerSoundCloud(title, artist, expectedDurationSec);
+  const scPromise = resolveServerSoundCloud(title, artist, expectedDurationSec, options?.album);
   let audRes: ResolvedServerStream[] = [];
   let scRes: ResolvedServerStream[] = [];
 
@@ -5479,6 +5733,7 @@ function isAllowedUpstreamAudioUrl(rawUrl: string): boolean {
 app.get('/api/catalog/resolve-stream', async (req, res) => {
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
   const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const album = typeof req.query['album'] === 'string' ? req.query['album'].trim().slice(0, 160) : '';
   const durationSecRaw = Number(req.query['durationSec'] || 0);
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
 
@@ -5488,7 +5743,7 @@ app.get('/api/catalog/resolve-stream', async (req, res) => {
   }
 
   try {
-    const resolved = await resolveServerFullAudio(title, artist, expectedDuration);
+    const resolved = await resolveServerFullAudio(title, artist, expectedDuration, { album });
     if (resolved?.url) {
       res.json({
         hasFull: true,
@@ -5518,6 +5773,7 @@ app.get('/api/catalog/resolve-stream', async (req, res) => {
 app.get('/api/catalog/download-track', async (req, res) => {
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
   const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const album = typeof req.query['album'] === 'string' ? req.query['album'].trim().slice(0, 160) : '';
   const durationSecRaw = Number(req.query['durationSec'] || 0);
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
 
@@ -5534,9 +5790,10 @@ app.get('/api/catalog/download-track', async (req, res) => {
   try {
     let best = await resolveServerFullAudio(title, artist, expectedDuration, {
       downloadableOnly: true,
+      album,
     });
     if (!best?.url) {
-      best = await resolveServerFullAudio(title, artist, expectedDuration);
+      best = await resolveServerFullAudio(title, artist, expectedDuration, { album });
     }
     if (!best?.url || aborted) {
       res.status(404).json({
@@ -5646,6 +5903,7 @@ app.get('/api/catalog/download-track', async (req, res) => {
 app.get('/api/catalog/track-stream', async (req, res) => {
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
   const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const album = typeof req.query['album'] === 'string' ? req.query['album'].trim().slice(0, 160) : '';
   const durationSecRaw = Number(req.query['durationSec'] || 0);
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
   const startSec = Math.max(0, Number(req.query['startSec'] || 0) || 0);
@@ -5657,7 +5915,7 @@ app.get('/api/catalog/track-stream', async (req, res) => {
 
   if (title) {
     try {
-      const resolved = await resolveServerFullAudio(title, artist, expectedDuration);
+      const resolved = await resolveServerFullAudio(title, artist, expectedDuration, { album });
       if (resolved?.url && !aborted && isAllowedUpstreamAudioUrl(resolved.url)) {
         if (!resolved.isHls) {
           const headers: Record<string, string> = {};
