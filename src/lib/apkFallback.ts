@@ -22,6 +22,7 @@ import {
   NATIVE_VR_USER_AGENT,
   resolveFullTrackNative,
   resolveFallbackAudioUrlNative,
+  resolveAllOpenArchiveCandidatesNative,
   resolveAltDirectAudioCandidatesNative,
   resolveBestDownloadableAudioNative,
   resolveNativeDirectAudioCandidates,
@@ -300,6 +301,21 @@ export async function fetchAltTrackDirectAudioCandidates(
   if (!isNativeApp() || !title.trim()) return [];
   try {
     return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec, forceRefresh, album);
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchAllOpenArchiveCandidates(
+  title: string,
+  artist: string,
+  durationSec?: number,
+  forceRefresh = false,
+  album?: string,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNativeApp() || !title.trim()) return [];
+  try {
+    return await resolveAllOpenArchiveCandidatesNative(title, artist, durationSec, forceRefresh, album);
   } catch {
     return [];
   }

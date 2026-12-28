@@ -2226,7 +2226,7 @@ function extractCandidatesFromPlayerResponse(
   const pushUrl = (url?: string) => {
     if (!url || seen.has(url)) return;
     seen.add(url);
-    out.push({ url, userAgent, videoId });
+    out.push({ url, userAgent, videoId, source: 'youtube' });
   };
 
   const adaptive = res.streamingData?.adaptiveFormats ?? [];
@@ -4158,10 +4158,10 @@ async function resolveDailymotionCandidatesNative(
       return true;
     });
     const out: NativeAudioCandidate[] = [];
-    for (const h of hits.slice(0, 1)) {
+    for (const h of hits.slice(0, 2)) {
       const meta = await httpRequestText(
         `https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(h.id!)}`,
-        { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2400 },
+        { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2800 },
       );
       if (!meta.ok || !meta.text) continue;
       const mj = JSON.parse(meta.text) as { qualities?: { auto?: Array<{ url?: string }> } };
@@ -4179,6 +4179,7 @@ async function resolveDailymotionCandidatesNative(
           ext: 'm3u8',
           mimeType: 'application/x-mpegURL',
         });
+        break;
       }
     }
     nativeDailymotionCache.set(cacheKey, { ts: Date.now(), candidates: out });
@@ -4236,6 +4237,36 @@ export async function resolveBestDownloadableAudioNative(
   ]);
   if (downloadable.length > 0) return downloadable[0];
   return null;
+}
+
+export async function resolveAllOpenArchiveCandidatesNative(
+  title: string,
+  artist: string,
+  durationSec?: number,
+  forceRefresh = false,
+  album?: string,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const [sc, aud, od, dm, ia, pt, bc, fw, wm] = await Promise.all([
+    resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh, album).catch(() => []),
+    resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolveOdyseeCandidatesNative(title, artist || '', durationSec, forceRefresh, album).catch(() => []),
+    resolveDailymotionCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolvePeerTubeCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolveBandcampCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolveFunkwhaleCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+    resolveWikimediaCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+  ]);
+  const seen = new Set<string>();
+  const combined: NativeAudioCandidate[] = [];
+  for (const c of sortCandidatesByQuality([...aud, ...ia, ...fw, ...wm, ...bc, ...sc, ...od, ...pt, ...dm])) {
+    if (c?.url && !seen.has(c.url)) {
+      seen.add(c.url);
+      combined.push(c);
+    }
+  }
+  return combined;
 }
 
 export async function resolveAltDirectAudioCandidatesNative(
@@ -4535,6 +4566,7 @@ export async function resolveNativeDirectAudioCandidates(
       artist || '',
       durationSec,
       forceRefresh,
+      album,
     );
     pushUnique(deep);
   }
