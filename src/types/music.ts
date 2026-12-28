@@ -143,6 +143,9 @@ export interface TrackPlaybackError {
   title: string;
   artist: string;
   album?: string;
+  durationMs?: number;
+  trackSource?: string;
+  platform?: string;
   code: string;
   message: string;
   detail?: string;
