@@ -4533,6 +4533,7 @@ interface ResolvedServerStream {
     | 'internet-archive'
     | 'audius'
     | 'soundcloud'
+    | 'odysee'
     | 'peertube'
     | 'bandcamp'
     | 'funkwhale'
@@ -5583,15 +5584,279 @@ async function resolveServerWikimedia(
   }
 }
 
-async function resolveServerFullAudio(
+async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  headerTimeoutMs: number,
+  clientAbort?: AbortSignal,
+): Promise<Response> {
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    ac.abort(new DOMException('Header timeout', 'TimeoutError'));
+  }, headerTimeoutMs);
+  const onClientAbort = () => {
+    ac.abort(new DOMException('Client disconnected', 'AbortError'));
+  };
+  if (clientAbort) {
+    if (clientAbort.aborted) {
+      if (timer) clearTimeout(timer);
+      throw new DOMException('Client disconnected', 'AbortError');
+    }
+    clientAbort.addEventListener('abort', onClientAbort, { once: true });
+  }
+  try {
+    const resp = await fetch(url, { ...init, signal: ac.signal });
+    // Clear header timer immediately so long audio streams are NEVER aborted mid-song!
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    return resp;
+  } catch (err) {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    throw err;
+  } finally {
+    if (clientAbort) {
+      clientAbort.removeEventListener('abort', onClientAbort);
+    }
+  }
+}
+
+async function pipeReadableBody(
+  body: ReadableStream<Uint8Array>,
+  res: import('express').Response,
+  isAborted: () => boolean,
+  idleTimeoutMs = 25000,
+): Promise<boolean> {
+  const reader = body.getReader();
+  try {
+    while (!isAborted()) {
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const readRes = await Promise.race([
+        reader.read(),
+        new Promise<{ done: true; value: undefined; timedOut: true }>((resolve) => {
+          idleTimer = setTimeout(() => resolve({ done: true, value: undefined, timedOut: true }), idleTimeoutMs);
+        }),
+      ]);
+      if (idleTimer) clearTimeout(idleTimer);
+      if ('timedOut' in readRes && readRes.timedOut) {
+        void reader.cancel().catch(() => {});
+        return false;
+      }
+      if (readRes.done) return true;
+      if (readRes.value && !res.write(Buffer.from(readRes.value))) {
+        await new Promise<void>((r) => {
+          const done = () => r();
+          res.once('drain', done);
+          res.once('close', done);
+        });
+      }
+    }
+    void reader.cancel().catch(() => {});
+    return false;
+  } catch {
+    void reader.cancel().catch(() => {});
+    return false;
+  }
+}
+
+const serverOdyseeCache = new Map<string, { ts: number; streams: ResolvedServerStream[] }>();
+
+async function resolveServerOdysee(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  album?: string,
+): Promise<ResolvedServerStream[]> {
+  if (!title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const cleanAlbum = cleanExpectedServerAlbum(album);
+  const wantAlbumNorm = normalizeMatchKey(cleanAlbum);
+  const primaryArtist =
+    artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isServerWantLive(`${title} ${album || ''}`);
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const cacheKey = `${wantTitleNorm}::${normalizeArtistKey(primaryArtist)}::${wantAlbumNorm}::${wantLive ? 'live' : 'studio'}`;
+  const cached = serverOdyseeCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 20 * 60 * 1000) {
+    return cached.streams;
+  }
+
+  try {
+    const q = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const searchResp = await fetch(
+      `https://lighthouse.odysee.tv/search?s=${encodeURIComponent(q)}&size=8&free_only=true`,
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SonoraMusicPlayer/1.2)' },
+        signal: AbortSignal.timeout(2600),
+      },
+    );
+    if (!searchResp.ok) return [];
+    const hits = (await searchResp.json()) as Array<{ name?: string; claimId?: string }>;
+    const uris = hits
+      .filter((h) => h.name && h.claimId && /^[a-f0-9]{40}$/i.test(h.claimId))
+      .slice(0, 8)
+      .map((h) => `lbry://${h.name}#${h.claimId}`);
+    if (uris.length === 0) {
+      serverOdyseeCache.set(cacheKey, { ts: Date.now(), streams: [] });
+      return [];
+    }
+
+    const resolveResp = await fetch('https://api.na-backend.odysee.com/api/v1/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      body: JSON.stringify({ method: 'resolve', params: { urls: uris } }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!resolveResp.ok) return [];
+    const resolveJson = (await resolveResp.json()) as {
+      result?: Record<
+        string,
+        {
+          name?: string;
+          claim_id?: string;
+          signing_channel?: { name?: string };
+          value?: {
+            title?: string;
+            description?: string;
+            audio?: { duration?: number };
+            video?: { duration?: number };
+            source?: { media_type?: string; size?: string };
+          };
+        }
+      >;
+    };
+
+    const scored: Array<{ name: string; claimId: string; durSec: number; score: number; isAudio: boolean }> = [];
+    for (const item of Object.values(resolveJson.result ?? {})) {
+      const name = item?.name;
+      const claimId = item?.claim_id;
+      const v = item?.value;
+      if (!name || !claimId || !v?.title || !v.source) continue;
+      const mediaType = (v.source.media_type || '').toLowerCase();
+      if (!/^(audio\/|video\/mp4|video\/webm)/.test(mediaType)) continue;
+      if (/midi|x-midi/.test(mediaType)) continue;
+      const durSec = Math.round(Number(v.audio?.duration || v.video?.duration || 0));
+      if (durSec < 55 || durSec > 600) continue;
+
+      const itemTitle = v.title;
+      const desc = (v.description || '').slice(0, 400);
+      const chName = item.signing_channel?.name || '';
+      if (hasServerUnwantedVariant(`${title} ${cleanAlbum}`, `${itemTitle} ${name.replace(/-/g, ' ')}`)) continue;
+      if (!wantLive && /\b(totp|top\s+of\s+the\s+pops|full\s+album|album\s+completo|hd\s+concert|dvd|tv\s+show)\b/i.test(`${itemTitle} ${name}`)) continue;
+      if (chName && hasServerUnwantedVariant(title, chName)) continue;
+
+      // Strip artist prefix or year suffix for strict title match
+      const strippedTitle = itemTitle
+        .replace(/^\s*[^–—-]+?\s*[–—-]\s+/, (m) => {
+          const left = normalizeMatchKey(m.replace(/[–—-]+/g, ''));
+          return wantArtistNorm && left && (left.includes(wantArtistNorm) || wantArtistNorm.includes(left))
+            ? ''
+            : m;
+        })
+        .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+        .replace(/\b(?:official\s+(?:music\s+)?video|hd\s+rip|hq|hd|remastered|audio)\b/gi, '')
+        .trim();
+      const titleMatch = isStrictServerTrackTitleMatch(cleanTitle, strippedTitle || itemTitle, primaryArtist);
+      if (!titleMatch.matched) continue;
+
+      if (wantArtistNorm) {
+        const hay = normalizeMatchKey(`${itemTitle} ${name.replace(/-/g, ' ')} ${chName}`);
+        if (!hay.includes(wantArtistNorm) && !artistNamesMatch(itemTitle, primaryArtist)) continue;
+      }
+
+      const durDiff =
+        expectedDurationSec && expectedDurationSec > 45
+          ? Math.abs(durSec - expectedDurationSec)
+          : 0;
+      if (expectedDurationSec && expectedDurationSec > 45 && durDiff > 16) continue;
+
+      let score = titleMatch.exact ? 36 : 22;
+      const isAudio = mediaType.startsWith('audio/');
+      if (isAudio) score += 20;
+      if (wantAlbumNorm && normalizeMatchKey(`${itemTitle} ${desc}`).includes(wantAlbumNorm)) {
+        score += 24;
+      }
+      if (expectedDurationSec && expectedDurationSec > 45) {
+        if (durDiff <= 4) score += 28;
+        else if (durDiff <= 9) score += 16;
+        else score += 4;
+      }
+      scored.push({ name, claimId, durSec, score, isAudio });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const out: ResolvedServerStream[] = [];
+    for (const pick of scored.slice(0, 2)) {
+      try {
+        const dlResp = await fetch(
+          `https://odysee.com/$/download/${encodeURIComponent(pick.name)}/${pick.claimId}`,
+          {
+            method: 'GET',
+            redirect: 'manual',
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (compatible; SonoraMusicPlayer/1.2)',
+              Referer: 'https://odysee.com/',
+            },
+            signal: AbortSignal.timeout(2600),
+          },
+        );
+        const loc = dlResp.headers.get('location');
+        if (loc && /^https:\/\/[a-z0-9.-]*odycdn\.com\//i.test(loc)) {
+          out.push({
+            url: loc,
+            isHls: false,
+            source: 'odysee',
+            format: pick.isAudio ? 'mp3' : 'mp4',
+            ext: pick.isAudio ? 'mp3' : 'mp4',
+            mimeType: pick.isAudio ? 'audio/mpeg' : 'video/mp4',
+            qualityScore: pick.isAudio ? 16 : 13,
+            bitrateKbps: pick.isAudio ? 192 : 128,
+            durationSec: pick.durSec,
+            ts: Date.now(),
+          });
+          break; // 1 verified working signed stream is enough and avoids rate limits
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    serverOdyseeCache.set(cacheKey, { ts: Date.now(), streams: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+interface ResolveServerResult {
+  stream: ResolvedServerStream | null;
+  sourcesChecked: string[];
+  errorCode?: string;
+  errorMessage?: string;
+  errorDetail?: string;
+}
+
+async function resolveServerFullAudioWithDiag(
   title: string,
   artist: string,
   expectedDurationSec?: number,
   options?: { downloadableOnly?: boolean; album?: string },
-): Promise<ResolvedServerStream | null> {
-  if (!title.trim()) return null;
+): Promise<ResolveServerResult> {
+  if (!title.trim()) {
+    return {
+      stream: null,
+      sourcesChecked: [],
+      errorCode: 'INVALID_TITLE',
+      errorMessage: 'La pista no tiene título válido.',
+    };
+  }
   const cleanTitle = cleanLyricsTrackTitle(title) || title;
-  const cleanAlbumNorm = normalizeMatchKey(cleanExpectedServerAlbum(options?.album));
+  const cleanAlbum = cleanExpectedServerAlbum(options?.album);
+  const cleanAlbumNorm = normalizeMatchKey(cleanAlbum);
   const primaryArtist =
     artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
   const wantLive = isServerWantLive(`${title} ${options?.album || ''}`);
@@ -5599,7 +5864,7 @@ async function resolveServerFullAudio(
   const cacheKey = `${dlFlag}::${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${cleanAlbumNorm}::${wantLive ? 'live' : 'studio'}`;
   const cached = resolvedServerStreamCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 15 * 60 * 1000) {
-    return cached;
+    return { stream: cached, sourcesChecked: [cached.source] };
   }
 
   const sortByMode = (list: ResolvedServerStream[]) => {
@@ -5615,88 +5880,128 @@ async function resolveServerFullAudio(
 
   // For downloads/exports: search ALL working open-source archives IN PARALLEL and wait for highest quality
   if (options?.downloadableOnly) {
-    const [iaList, audList, scList, ptList, bcList, fwList, wmList] = await Promise.all([
+    const sourcesChecked = [
+      'Internet Archive',
+      'Audius',
+      'SoundCloud',
+      'Odysee',
+      'PeerTube',
+      'Bandcamp',
+      'Funkwhale',
+      'Wikimedia',
+    ];
+    const [iaList, audList, scList, odList, ptList, bcList, fwList, wmList] = await Promise.all([
       resolveServerInternetArchive(title, artist, expectedDurationSec),
       resolveServerAudius(title, artist, expectedDurationSec),
       resolveServerSoundCloud(title, artist, expectedDurationSec, options?.album),
+      resolveServerOdysee(title, artist, expectedDurationSec, options?.album),
       resolveServerPeerTube(title, artist, expectedDurationSec),
       resolveServerBandcamp(title, artist, expectedDurationSec),
       resolveServerFunkwhale(title, artist, expectedDurationSec),
       resolveServerWikimedia(title, artist, expectedDurationSec),
     ]);
     const combined = sortByMode(
-      [...iaList, ...fwList, ...wmList, ...audList, ...bcList, ...ptList, ...scList].filter((s) => !s.isHls),
+      [...iaList, ...fwList, ...wmList, ...audList, ...bcList, ...ptList, ...odList, ...scList].filter((s) => !s.isHls),
     );
-    if (combined.length === 0) return null;
+    if (combined.length === 0) {
+      return {
+        stream: null,
+        sourcesChecked,
+        errorCode: 'NOT_FOUND',
+        errorMessage: 'No se encontró una versión de estudio completa descargable en ninguna biblioteca abierta.',
+        errorDetail: cleanAlbum
+          ? `Buscado: ${primaryArtist} – ${cleanTitle} (álbum: ${cleanAlbum}). Las vistas previas de 30s, covers, directos y MIDIs están bloqueados.`
+          : `Buscado: ${primaryArtist} – ${cleanTitle}. Las vistas previas de 30s, covers, directos y MIDIs están bloqueados.`,
+      };
+    }
     const best = combined[0];
     resolvedServerStreamCache.set(cacheKey, best);
-    return best;
+    return { stream: best, sourcesChecked };
   }
 
-  // Tier 1 (fast playback): return IMMEDIATELY on first Audius or SoundCloud studio match (0ms stall!)
-  const audPromise = resolveServerAudius(title, artist, expectedDurationSec);
-  const scPromise = resolveServerSoundCloud(title, artist, expectedDurationSec, options?.album);
-  let audRes: ResolvedServerStream[] = [];
-  let scRes: ResolvedServerStream[] = [];
+  // Fast overlapping race: start Tier 1 (Audius + SoundCloud) immediately;
+  // if neither yields a studio match within 650ms, start Tier 2 (Odysee + IA + Bandcamp + PeerTube + Funkwhale + Wikimedia) in parallel!
+  const sourcesChecked = new Set<string>(['Audius', 'SoundCloud']);
+  const audPromise = resolveServerAudius(title, artist, expectedDurationSec).catch(() => [] as ResolvedServerStream[]);
+  const scPromise = resolveServerSoundCloud(title, artist, expectedDurationSec, options?.album).catch(() => [] as ResolvedServerStream[]);
 
-  const fastWinner = await new Promise<'aud' | 'sc' | 'done'>((resolve) => {
-    let audDone = false;
-    let scDone = false;
+  const winner = await new Promise<ResolvedServerStream | null>((resolve) => {
     let settled = false;
-    const finish = (kind: 'aud' | 'sc' | 'done') => {
+    let pending = 2;
+    let tier2Started = false;
+    const finish = (s: ResolvedServerStream | null) => {
       if (settled) return;
       settled = true;
-      resolve(kind);
+      if (tier2Timer) clearTimeout(tier2Timer);
+      resolve(s);
     };
-    const checkDone = () => {
-      if (audDone && scDone) finish('done');
+    const trackList = (p: Promise<ResolvedServerStream[]>) => {
+      void p.then((list) => {
+        if (settled) return;
+        const sorted = sortByMode([...list]);
+        if (sorted.length > 0) {
+          finish(sorted[0]);
+          return;
+        }
+        pending -= 1;
+        if (pending === 0) {
+          if (!tier2Started) {
+            startTier2();
+          } else {
+            finish(null);
+          }
+        }
+      });
     };
-    void audPromise
-      .then((list) => {
-        audDone = true;
-        audRes = list;
-        if (list.length > 0) finish('aud');
-        else checkDone();
-      })
-      .catch(() => {
-        audDone = true;
-        checkDone();
-      });
-    void scPromise
-      .then((list) => {
-        scDone = true;
-        scRes = list;
-        if (list.length > 0) finish('sc');
-        else checkDone();
-      })
-      .catch(() => {
-        scDone = true;
-        checkDone();
-      });
+    const startTier2 = () => {
+      if (tier2Started || settled) return;
+      tier2Started = true;
+      if (tier2Timer) {
+        clearTimeout(tier2Timer);
+        tier2Timer = null;
+      }
+      const tier2Sources: Array<[string, Promise<ResolvedServerStream[]>]> = [
+        ['Odysee', resolveServerOdysee(title, artist, expectedDurationSec, options?.album).catch(() => [])],
+        ['Internet Archive', resolveServerInternetArchive(title, artist, expectedDurationSec).catch(() => [])],
+        ['Bandcamp', resolveServerBandcamp(title, artist, expectedDurationSec).catch(() => [])],
+        ['PeerTube', resolveServerPeerTube(title, artist, expectedDurationSec).catch(() => [])],
+        ['Funkwhale', resolveServerFunkwhale(title, artist, expectedDurationSec).catch(() => [])],
+        ['Wikimedia', resolveServerWikimedia(title, artist, expectedDurationSec).catch(() => [])],
+      ];
+      pending += tier2Sources.length;
+      for (const [label, prom] of tier2Sources) {
+        sourcesChecked.add(label);
+        trackList(prom);
+      }
+    };
+    let tier2Timer: ReturnType<typeof setTimeout> | null = setTimeout(startTier2, 650);
+    trackList(audPromise);
+    trackList(scPromise);
   });
 
-  if (fastWinner !== 'done') {
-    const fastList = sortByMode([...audRes, ...scRes]);
-    if (fastList.length > 0) {
-      const best = fastList[0];
-      resolvedServerStreamCache.set(cacheKey, best);
-      return best;
-    }
+  if (winner) {
+    resolvedServerStreamCache.set(cacheKey, winner);
+    return { stream: winner, sourcesChecked: Array.from(sourcesChecked) };
   }
+  return {
+    stream: null,
+    sourcesChecked: Array.from(sourcesChecked),
+    errorCode: 'NOT_FOUND',
+    errorMessage: 'No se encontró una versión de estudio original completa en las bibliotecas abiertas.',
+    errorDetail: cleanAlbum
+      ? `Buscado: ${primaryArtist} – ${cleanTitle} (álbum: ${cleanAlbum}). Se omitieron vistas previas de 30s, directos, covers, instrumentales y MIDIs.`
+      : `Buscado: ${primaryArtist} – ${cleanTitle}. Se omitieron vistas previas de 30s, directos, covers, instrumentales y MIDIs.`,
+  };
+}
 
-  // Tier 2 (deep open-source fallback): search IA + PeerTube + Bandcamp + Funkwhale + Wikimedia IN PARALLEL
-  const [iaList, ptList, bcList, fwList, wmList] = await Promise.all([
-    resolveServerInternetArchive(title, artist, expectedDurationSec),
-    resolveServerPeerTube(title, artist, expectedDurationSec),
-    resolveServerBandcamp(title, artist, expectedDurationSec),
-    resolveServerFunkwhale(title, artist, expectedDurationSec),
-    resolveServerWikimedia(title, artist, expectedDurationSec),
-  ]);
-  const deepList = sortByMode([...iaList, ...fwList, ...wmList, ...bcList, ...ptList]);
-  if (deepList.length === 0) return null;
-  const best = deepList[0];
-  resolvedServerStreamCache.set(cacheKey, best);
-  return best;
+async function resolveServerFullAudio(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  options?: { downloadableOnly?: boolean; album?: string },
+): Promise<ResolvedServerStream | null> {
+  const res = await resolveServerFullAudioWithDiag(title, artist, expectedDurationSec, options);
+  return res.stream;
 }
 
 function isAllowedUpstreamAudioUrl(rawUrl: string): boolean {
@@ -5718,6 +6023,8 @@ function isAllowedUpstreamAudioUrl(rawUrl: string): boolean {
       host.endsWith('.cloudfront.net') ||
       host.endsWith('.theaudius.org') ||
       host.endsWith('.culturallink.org') ||
+      host === 'player.odycdn.com' ||
+      host.endsWith('.odycdn.com') ||
       host === 'bandcamp.com' ||
       host.endsWith('.bcbits.com') ||
       host === 'upload.wikimedia.org' ||
@@ -5738,36 +6045,58 @@ app.get('/api/catalog/resolve-stream', async (req, res) => {
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : undefined;
 
   if (!title) {
-    res.json({ hasFull: false, hasFallback: false, streamMode: 'none', isDirect: false });
+    res.json({
+      hasFull: false,
+      hasFallback: false,
+      streamMode: 'none',
+      isDirect: false,
+      errorCode: 'INVALID_TITLE',
+      errorMessage: 'Título de canción no válido.',
+    });
     return;
   }
 
   try {
-    const resolved = await resolveServerFullAudio(title, artist, expectedDuration, { album });
-    if (resolved?.url) {
+    const diag = await resolveServerFullAudioWithDiag(title, artist, expectedDuration, { album });
+    if (diag.stream?.url) {
       res.json({
         hasFull: true,
         hasFallback: false,
         streamMode: 'full',
         isDirect: true,
-        source: resolved.source,
-        format: resolved.format,
-        ext: resolved.ext,
-        bitrateKbps: resolved.bitrateKbps,
-        durationSec: resolved.durationSec,
+        source: diag.stream.source,
+        format: diag.stream.format,
+        ext: diag.stream.ext,
+        bitrateKbps: diag.stream.bitrateKbps,
+        durationSec: diag.stream.durationSec,
+        sourcesChecked: diag.sourcesChecked,
       });
       return;
     }
-  } catch {
-    // Fall through
+    res.json({
+      hasFull: false,
+      hasFallback: false,
+      streamMode: 'none',
+      isDirect: false,
+      errorCode: diag.errorCode || 'NOT_FOUND',
+      errorMessage:
+        diag.errorMessage ||
+        'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+      errorDetail: diag.errorDetail,
+      sourcesChecked: diag.sourcesChecked,
+    });
+    return;
+  } catch (err) {
+    res.json({
+      hasFull: false,
+      hasFallback: false,
+      streamMode: 'none',
+      isDirect: false,
+      errorCode: 'RESOLVE_ERROR',
+      errorMessage: 'Error interno al consultar los servidores de audio abierto.',
+      errorDetail: err instanceof Error ? err.message : undefined,
+    });
   }
-  // 30-second previews are completely disabled
-  res.json({
-    hasFull: false,
-    hasFallback: false,
-    streamMode: 'none',
-    isDirect: false,
-  });
 });
 
 app.get('/api/catalog/download-track', async (req, res) => {
@@ -5783,8 +6112,10 @@ app.get('/api/catalog/download-track', async (req, res) => {
   }
 
   let aborted = false;
+  const reqAbort = new AbortController();
   req.on('close', () => {
     aborted = true;
+    reqAbort.abort();
   });
 
   try {
@@ -5815,7 +6146,7 @@ app.get('/api/catalog/download-track', async (req, res) => {
     const fileName = `${safeBase || 'sonora_track'}.${safeExt}`;
 
     if (best.isHls) {
-      const m3u8Resp = await fetch(best.url, { signal: AbortSignal.timeout(6000) });
+      const m3u8Resp = await fetchWithHeaderTimeout(best.url, {}, 8000, reqAbort.signal);
       if (!m3u8Resp.ok || aborted) {
         res.status(502).json({ error: 'No se pudo leer el flujo de audio completo.' });
         return;
@@ -5841,14 +6172,17 @@ app.get('/api/catalog/download-track', async (req, res) => {
       res.setHeader('X-Sonora-Format', best.format);
       const pipeSeg = async (u: string) => {
         if (!isAllowedUpstreamAudioUrl(u)) return;
-        const sr = await fetch(u, { signal: AbortSignal.timeout(10000) });
-        if (!sr.ok || !sr.body || aborted) return;
-        const reader = sr.body.getReader();
-        while (!aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!res.write(Buffer.from(value))) {
-            await new Promise<void>((r) => res.once('drain', r));
+        for (let attempt = 0; attempt < 2 && !aborted; attempt += 1) {
+          try {
+            const sr = await fetchWithHeaderTimeout(u, {}, 10000, reqAbort.signal);
+            if (!sr.ok || !sr.body || aborted) {
+              if (attempt === 0 && sr.status >= 500) continue;
+              return;
+            }
+            const ok = await pipeReadableBody(sr.body, res, () => aborted, 25000);
+            if (ok) return;
+          } catch {
+            if (attempt === 0 && !aborted) continue;
           }
         }
       };
@@ -5861,10 +6195,17 @@ app.get('/api/catalog/download-track', async (req, res) => {
       return;
     }
 
-    const up = await fetch(best.url, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-    });
+    const upHeaders: Record<string, string> = {};
+    if (best.source === 'odysee') {
+      upHeaders['Referer'] = 'https://odysee.com/';
+      upHeaders['User-Agent'] = 'Mozilla/5.0 (compatible; SonoraMusicPlayer/1.2)';
+    }
+    const up = await fetchWithHeaderTimeout(
+      best.url,
+      { redirect: 'follow', headers: upHeaders },
+      12000,
+      reqAbort.signal,
+    );
     const upCt = (up.headers.get('content-type') || '').toLowerCase();
     if (
       !up.ok ||
@@ -5884,14 +6225,7 @@ app.get('/api/catalog/download-track', async (req, res) => {
     const cl = up.headers.get('content-length');
     if (cl) res.setHeader('Content-Length', cl);
 
-    const reader = up.body.getReader();
-    while (!aborted) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!res.write(Buffer.from(value))) {
-        await new Promise<void>((r) => res.once('drain', r));
-      }
-    }
+    await pipeReadableBody(up.body, res, () => aborted, 30000);
     res.end();
   } catch {
     if (!res.headersSent) {
@@ -5909,18 +6243,30 @@ app.get('/api/catalog/track-stream', async (req, res) => {
   const startSec = Math.max(0, Number(req.query['startSec'] || 0) || 0);
 
   let aborted = false;
+  const reqAbort = new AbortController();
   req.on('close', () => {
     aborted = true;
+    reqAbort.abort();
   });
 
   if (title) {
     try {
-      const resolved = await resolveServerFullAudio(title, artist, expectedDuration, { album });
+      const diag = await resolveServerFullAudioWithDiag(title, artist, expectedDuration, { album });
+      const resolved = diag.stream;
       if (resolved?.url && !aborted && isAllowedUpstreamAudioUrl(resolved.url)) {
         if (!resolved.isHls) {
           const headers: Record<string, string> = {};
           if (typeof req.headers.range === 'string') headers['Range'] = req.headers.range;
-          const up = await fetch(resolved.url, { headers, signal: AbortSignal.timeout(8000) });
+          if (resolved.source === 'odysee') {
+            headers['Referer'] = 'https://odysee.com/';
+            headers['User-Agent'] = 'Mozilla/5.0 (compatible; SonoraMusicPlayer/1.2)';
+          }
+          const up = await fetchWithHeaderTimeout(
+            resolved.url,
+            { headers, redirect: 'follow' },
+            10000,
+            reqAbort.signal,
+          );
           const upCt = (up.headers.get('content-type') || '').toLowerCase();
           if (
             up.ok &&
@@ -5936,20 +6282,21 @@ app.get('/api/catalog/track-stream', async (req, res) => {
             if (cl) res.setHeader('Content-Length', cl);
             const cr = up.headers.get('content-range');
             if (cr) res.setHeader('Content-Range', cr);
-            const reader = up.body.getReader();
-            while (!aborted) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (!res.write(Buffer.from(value))) {
-                await new Promise<void>((r) => res.once('drain', r));
-              }
-            }
+            // Idle watchdog only (25s), NEVER aborts active songs after 8s!
+            await pipeReadableBody(up.body, res, () => aborted, 25000);
             res.end();
+            return;
+          }
+          if (!res.headersSent) {
+            res.status(up.status >= 400 ? up.status : 502).json({
+              error: `El servidor de origen (${resolved.source}) rechazó la transmisión (HTTP ${up.status}).`,
+              code: `UPSTREAM_${up.status}`,
+            });
             return;
           }
         } else {
           // Stream unencrypted SoundCloud fMP4 HLS (init.mp4 + dataXXX.m4s) sequentially as audio/mp4
-          const m3u8Resp = await fetch(resolved.url, { signal: AbortSignal.timeout(4500) });
+          const m3u8Resp = await fetchWithHeaderTimeout(resolved.url, {}, 7000, reqAbort.signal);
           if (m3u8Resp.ok && !aborted) {
             const m3u8 = await m3u8Resp.text();
             const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/);
@@ -5989,18 +6336,21 @@ app.get('/api/catalog/track-stream', async (req, res) => {
               res.setHeader('X-Sonora-Format', resolved.format);
               const pipeUrl = async (u: string) => {
                 if (!isAllowedUpstreamAudioUrl(u)) return false;
-                const sr = await fetch(u, { signal: AbortSignal.timeout(8000) });
-                const segCt = (sr.headers.get('content-type') || '').toLowerCase();
-                if (!sr.ok || !sr.body || aborted || /midi|x-midi|text\/html|application\/json/i.test(segCt)) return false;
-                const reader = sr.body.getReader();
-                while (!aborted) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (!res.write(Buffer.from(value))) {
-                    await new Promise<void>((r) => res.once('drain', r));
+                for (let attempt = 0; attempt < 2 && !aborted; attempt += 1) {
+                  try {
+                    const sr = await fetchWithHeaderTimeout(u, {}, 9000, reqAbort.signal);
+                    const segCt = (sr.headers.get('content-type') || '').toLowerCase();
+                    if (!sr.ok || !sr.body || aborted || /midi|x-midi|text\/html|application\/json/i.test(segCt)) {
+                      if (attempt === 0 && !aborted) continue;
+                      return false;
+                    }
+                    const ok = await pipeReadableBody(sr.body, res, () => aborted, 20000);
+                    if (ok) return true;
+                  } catch {
+                    if (attempt === 0 && !aborted) continue;
                   }
                 }
-                return true;
+                return false;
               };
               if (initUrl) {
                 await pipeUrl(initUrl);
@@ -6014,14 +6364,26 @@ app.get('/api/catalog/track-stream', async (req, res) => {
           }
         }
       }
+      if (!res.headersSent) {
+        res.status(404).json({
+          error:
+            diag.errorMessage ||
+            'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          code: diag.errorCode || 'NOT_FOUND',
+          detail: diag.errorDetail,
+          sourcesChecked: diag.sourcesChecked,
+        });
+        return;
+      }
     } catch {
-      // Fall through to 404 (30-second previews completely disabled)
+      // Fall through to 502/404 below
     }
   }
 
   if (!res.headersSent) {
     res.status(404).json({
       error: 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+      code: 'NOT_FOUND',
     });
   }
 });
