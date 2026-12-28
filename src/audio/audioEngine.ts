@@ -176,6 +176,13 @@ class SonoraAudioEngine {
 
   private fullTrackCache = new Map<string, string[]>();
   private inflightFullTrack = new Map<string, Promise<string[]>>();
+  private persistentTrackCacheLoaded = false;
+  private persistentTrackCacheMeta = new Map<string, number>();
+  private persistentCacheSaveTimer: number | null = null;
+  private prewarmQueue: Array<{ track: Track; warmStream: boolean }> = [];
+  private prewarmQueuedKeys = new Set<string>();
+  private prewarmDoneKeys = new Set<string>();
+  private prewarmActiveWorkers = 0;
   private prefetchedStreamMap = new Map<
     string,
     {
@@ -1439,6 +1446,52 @@ class SonoraAudioEngine {
     return `${track.id}::${track.title.toLowerCase()}::${track.artist.toLowerCase()}::${(track.album || '').toLowerCase()}`;
   }
 
+  private ensurePersistentTrackCacheLoaded(): void {
+    if (this.persistentTrackCacheLoaded) return;
+    this.persistentTrackCacheLoaded = true;
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem('sonora_resolved_video_ids_v1');
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, { ids?: string[]; ts?: number }>;
+      const now = Date.now();
+      const maxAge = 7 * 24 * 60 * 60 * 1000;
+      for (const [k, entry] of Object.entries(parsed || {})) {
+        if (!entry || !Array.isArray(entry.ids) || entry.ids.length === 0) continue;
+        const ts = Number(entry.ts || 0);
+        if (ts > 0 && now - ts > maxAge) continue;
+        const valid = entry.ids.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id));
+        if (valid.length > 0) {
+          this.fullTrackCache.set(k, valid);
+          this.persistentTrackCacheMeta.set(k, ts || now);
+        }
+      }
+    } catch {
+      // Ignore malformed/unavailable storage
+    }
+  }
+
+  private schedulePersistTrackCache(): void {
+    if (typeof window === 'undefined') return;
+    if (this.persistentCacheSaveTimer !== null) return;
+    this.persistentCacheSaveTimer = window.setTimeout(() => {
+      this.persistentCacheSaveTimer = null;
+      try {
+        const entries = Array.from(this.fullTrackCache.entries())
+          .map(([k, ids]) => ({ k, ids, ts: this.persistentTrackCacheMeta.get(k) || Date.now() }))
+          .sort((a, b) => b.ts - a.ts)
+          .slice(0, 600);
+        const obj: Record<string, { ids: string[]; ts: number }> = {};
+        for (const e of entries) {
+          obj[e.k] = { ids: e.ids, ts: e.ts };
+        }
+        window.localStorage.setItem('sonora_resolved_video_ids_v1', JSON.stringify(obj));
+      } catch {
+        // Ignore quota errors
+      }
+    }, 800);
+  }
+
   private resolveFullTrackIds(track: Track): Promise<string[]> {
     if (track.source === 'catalog' || track.source === 'radio' || track.source === 'podcast') {
       return Promise.resolve([]);
@@ -1449,9 +1502,10 @@ class SonoraAudioEngine {
         return Promise.resolve([rawVid]);
       }
     }
+    this.ensurePersistentTrackCacheLoaded();
     const key = this.getFullTrackCacheKey(track);
     const cached = this.fullTrackCache.get(key);
-    if (cached) return Promise.resolve(cached);
+    if (cached && cached.length > 0) return Promise.resolve(cached);
 
     const inflight = this.inflightFullTrack.get(key);
     if (inflight) return inflight;
@@ -1461,6 +1515,8 @@ class SonoraAudioEngine {
       .then((ids) => {
         if (ids.length > 0) {
           this.fullTrackCache.set(key, ids);
+          this.persistentTrackCacheMeta.set(key, Date.now());
+          this.schedulePersistTrackCache();
         }
         return ids;
       })
@@ -2072,6 +2128,108 @@ class SonoraAudioEngine {
       void this.resolveServerStreamCached(track, []).catch(() => {});
     }
     void this.resolveFullTrackIds(track).catch(() => {});
+  }
+
+  public prewarmTracks(
+    tracks: Track[],
+    opts?: { front?: boolean; limit?: number; warmStreamsCount?: number },
+  ): void {
+    if (!tracks || tracks.length === 0) return;
+    this.ensurePersistentTrackCacheLoaded();
+    const limit = opts?.limit ?? 60;
+    const warmStreamsCount = opts?.warmStreamsCount ?? 10;
+    const slice = tracks.slice(0, limit);
+    const items: Array<{ track: Track; warmStream: boolean }> = [];
+
+    for (let i = 0; i < slice.length; i += 1) {
+      const t = slice[i];
+      if (!t || !t.title || t.source === 'catalog' || t.source === 'radio' || t.source === 'podcast') {
+        continue;
+      }
+      const key = this.getFullTrackCacheKey(t);
+      const wantStream = i < warmStreamsCount;
+      const hasCachedIds = this.fullTrackCache.has(key) || t.id.startsWith('yt_');
+      const hasCachedStream = this.isAndroidNative()
+        ? (() => {
+            const c = this.prefetchedNativeCandidates.get(key);
+            return Boolean(c && Date.now() - c.ts < 20 * 60 * 1000 && c.candidates.length > 0);
+          })()
+        : this.prefetchedStreamMap.has(key);
+
+      if (hasCachedIds && (!wantStream || hasCachedStream)) {
+        this.prewarmDoneKeys.add(key);
+        continue;
+      }
+      if (this.prewarmQueuedKeys.has(key)) continue;
+      if (this.prewarmDoneKeys.has(key) && !wantStream) continue;
+
+      this.prewarmQueuedKeys.add(key);
+      items.push({ track: t, warmStream: wantStream });
+    }
+
+    if (items.length === 0) return;
+    if (opts?.front) {
+      this.prewarmQueue.unshift(...items);
+    } else {
+      this.prewarmQueue.push(...items);
+    }
+    if (this.prewarmQueue.length > 160) {
+      const dropped = this.prewarmQueue.splice(160);
+      for (const d of dropped) {
+        this.prewarmQueuedKeys.delete(this.getFullTrackCacheKey(d.track));
+      }
+    }
+    this.pumpPrewarmQueue();
+  }
+
+  private pumpPrewarmQueue(): void {
+    const MAX_WORKERS = 2;
+    while (this.prewarmActiveWorkers < MAX_WORKERS && this.prewarmQueue.length > 0) {
+      const job = this.prewarmQueue.shift();
+      if (!job) break;
+      const key = this.getFullTrackCacheKey(job.track);
+      this.prewarmQueuedKeys.delete(key);
+      this.prewarmActiveWorkers += 1;
+
+      void (async () => {
+        try {
+          const ids = await this.resolveFullTrackIds(job.track);
+          if (job.warmStream) {
+            const expectedDur =
+              job.track.durationMs > 35000 ? Math.round(job.track.durationMs / 1000) : undefined;
+            if (this.isAndroidNative()) {
+              const existing = this.prefetchedNativeCandidates.get(key);
+              if (!existing || Date.now() - existing.ts >= 20 * 60 * 1000 || existing.candidates.length === 0) {
+                const cands = await fetchAltTrackDirectAudioCandidates(
+                  job.track.title,
+                  job.track.artist,
+                  expectedDur,
+                  false,
+                  job.track.album,
+                ).catch(() => [] as NativeAudioCandidate[]);
+                if (cands.length > 0) {
+                  this.prefetchedNativeCandidates.set(key, {
+                    ts: Date.now(),
+                    candidates: cands,
+                    videoIds: ids,
+                  });
+                }
+              }
+            } else if (hasBackendServer()) {
+              await this.resolveServerStreamCached(job.track, ids).catch(() => null);
+            }
+          }
+          this.prewarmDoneKeys.add(key);
+        } catch {
+          // Ignore background prewarm failures silently
+        } finally {
+          window.setTimeout(() => {
+            this.prewarmActiveWorkers = Math.max(0, this.prewarmActiveWorkers - 1);
+            this.pumpPrewarmQueue();
+          }, 250);
+        }
+      })();
+    }
   }
 
   private startYouTubePlayback(
