@@ -1085,7 +1085,11 @@ export default function App() {
             ((curIdx >= 0 && curIdx + 1 < state.playbackContext.length) ||
               (state.repeatMode === 'all' && state.playbackContext.length > 1) ||
               (state.shuffle && state.playbackContext.length > 1)));
-        const maxSkips = Math.min(Math.max(remainingCount, 1), 8);
+        const errCode = info?.code || 'PLAYBACK_ERROR';
+        const isInfraErr = errCode === 'TIMEOUT' || errCode === 'NETWORK_ERROR' || errCode === 'NO_BACKEND';
+        const maxSkips = isInfraErr
+          ? Math.min(Math.max(remainingCount, 1), 3)
+          : Math.min(Math.max(remainingCount, 1), 5);
 
         if (hasNextInList && consecutiveErrorsRef.current < maxSkips) {
           consecutiveErrorsRef.current += 1;
@@ -1099,7 +1103,7 @@ export default function App() {
             autoSkipTimerRef.current = null;
             isAutoSkippingRef.current = true;
             handleNextTrack();
-          }, 260);
+          }, 420);
           return;
         }
 
