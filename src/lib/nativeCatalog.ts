@@ -1712,11 +1712,14 @@ export async function resolveFullTrackNative(
 
     if (
       !wantAltAudio &&
-      /\b(karaoke|instrumental|cover|ai\s+cover|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|8-?bit|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic)\b/i.test(
-        normCandFull,
+      /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i.test(
+        `${normCandFull} ${normalizeClassificationText(cand.channel || '')}`,
       )
     ) {
-      score -= 180;
+      score -= 240;
+    }
+    if (/\bu\/[a-z0-9_-]+/i.test(rawCandTitle) || /\bu\/[a-z0-9_-]+/i.test(cand.channel || '')) {
+      score -= 240;
     }
     if (
       !wantRemix &&
@@ -1724,13 +1727,13 @@ export async function resolveFullTrackNative(
         normCandFull,
       )
     ) {
-      score -= 180;
+      score -= 200;
     }
     if (!/\s[x×]\s|\bvs\.?\b/i.test(rawTitle) && /\s[x×]\s|\bvs\.?\b/i.test(rawCandTitle)) {
-      score -= 160;
+      score -= 180;
     }
     if (!wantLive && candIsLive) {
-      score -= 220;
+      score -= 240;
     }
     if (wantLive && candIsLive) {
       score += 30;
@@ -1738,22 +1741,10 @@ export async function resolveFullTrackNative(
 
     if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
       score += 56;
-    } else if (
-      targetTitleNorm.length >= 3 &&
-      (cleanCandNorm.includes(targetTitleNorm) || targetTitleNorm.includes(cleanCandNorm))
-    ) {
-      score += 24;
+    } else if (isStrictNativeTrackTitleMatch(cleanTitle, rawCandTitle, primaryArtist).matched) {
+      score += 42;
     } else {
-      const wantTokens = targetTitleNorm.split(/\s+/).filter((t) => t.length >= 2);
-      const candTokens = new Set(cleanCandNorm.split(/\s+/));
-      const overlap = wantTokens.filter((t) => candTokens.has(t)).length;
-      if (wantTokens.length > 0 && overlap === wantTokens.length) {
-        score += 18;
-      } else if (wantTokens.length >= 2 && overlap >= Math.ceil(wantTokens.length * 0.6)) {
-        score += 2;
-      } else {
-        score -= 120;
-      }
+      score -= 160;
     }
 
     if (targetArtistNorm) {
@@ -1957,8 +1948,16 @@ export interface NativeAudioCandidate {
   url: string;
   userAgent: string;
   videoId: string;
-  source?: 'youtube' | 'internet-archive' | 'audius' | 'soundcloud';
-  format?: 'flac' | 'm4a' | 'mp3' | 'ogg' | 'aac-hls' | 'opus' | 'unknown';
+  source?:
+    | 'youtube'
+    | 'internet-archive'
+    | 'audius'
+    | 'soundcloud'
+    | 'peertube'
+    | 'bandcamp'
+    | 'funkwhale'
+    | 'wikimedia';
+  format?: 'flac' | 'wav' | 'm4a' | 'mp3' | 'ogg' | 'aac-hls' | 'opus' | 'mp4' | 'unknown';
   bitrateKbps?: number;
   qualityScore?: number;
   durationSec?: number;
@@ -2062,6 +2061,10 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'slowed',
   'reverb',
   'sped up',
+  'speed up',
+  'daycore',
+  'doomer',
+  'vaporwave',
   'nightcore',
   'mashup',
   'mash up',
@@ -2072,10 +2075,75 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'medley',
   'popurri',
   'cover',
+  'covers',
+  'ai cover',
+  'drum cover',
+  'guitar cover',
+  'bass cover',
+  'vocal cover',
+  'piano cover',
+  'acoustic cover',
+  'flute cover',
+  'violin cover',
+  'ukulele cover',
+  'organ cover',
+  'piano version',
+  'guitar version',
+  'piano tutorial',
+  'guitar tutorial',
+  'piano instrumental',
   'karaoke',
   'instrumental',
+  'backing track',
+  'play along',
+  'playalong',
+  'minus one',
+  'stems',
+  'multitrack',
+  'isolated',
+  'midi',
+  'mid',
+  'general midi',
+  'midi file',
+  'midi version',
+  'midi cover',
+  '8bit',
+  '8 bit',
+  '16bit',
+  '16 bit',
+  'chiptune',
+  'chip tune',
+  'musescore',
+  'timidity',
+  'fluidsynth',
+  'soundfont',
+  'lilypond',
+  'synthesia',
+  'music box',
+  'musicbox',
+  'caja de musica',
+  'polyphonic',
+  'famitracker',
+  'nintendo',
+  'gameboy',
+  'snes',
+  'nes',
+  'sega',
+  'kar',
+  'cdg',
+  'sequencer',
+  'electronic rendering',
+  'synthesized',
+  'kalimba',
+  'kazoo',
+  'keytar',
+  'recorder',
+  'lullaby',
+  'cuna',
+  'reddit',
   '8d',
   'tribute',
+  'tributo',
   'parody',
   '1 hour',
   'loop',
@@ -2092,10 +2160,6 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'acoustic',
   'acustico',
   'acustica',
-  'piano',
-  'guitarra',
-  'guitar',
-  'violin',
   'live',
   'directo',
   'en vivo',
@@ -2162,14 +2226,11 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'lofi',
   'lo fi',
   'hardstyle',
-  'techno',
-  'house',
   'phonk',
   'drill',
   'tiktok',
   'tik tok',
   'sped',
-  'speed up',
   'pitch',
   '16d',
   '432hz',
@@ -2197,16 +2258,34 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'radio edit',
   'orchestral',
   'symphonic',
-  'ai cover',
   'spanish version',
   'english version',
   'version en',
 ];
 
+const NATIVE_TAG_BAD_RE =
+  /\b(cover|covers|ai\s*cover|drum\s*cover|guitar\s*cover|bass\s*cover|vocal\s*cover|piano\s*cover|acoustic\s*cover|tribute|tributo|karaoke|instrumental|remix|rmx|mashup|bootleg|midi|mid|general\s*midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s*tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|musicbox|famitracker|polyphonic|ringtone|live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concert|concierto|unplugged|soundboard|fancam|slowed|sped\s*up|speed\s*up|nightcore|reverb|bass\s*boosted|backing\s*track|play\s*along|playalong|minus\s*one|stems|multitrack|isolated|reddit|sequencer|synthesized|electronic\s+rendering|lullaby|cuna|vaporwave|daycore|doomer)\b/i;
+
+const NATIVE_MIDI_SYNTH_RE =
+  /\b(midi|mid|general\s*midi|midi\s*file|midi\s*version|midi\s*cover|musescore|lilypond|timidity|fluidsynth|soundfont|synthesia|sequencer|electronic\s+rendering|synthesized|8-?\s*bit|16-?\s*bit|chiptune|chip\s*tune|famitracker|music\s*box|musicbox|polyphonic|kar|cdg|ringtone)\b/i;
+
+const NATIVE_REDDIT_USER_RE = /\bu\/[a-z0-9_-]+/i;
 const NATIVE_LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b/;
 const NATIVE_LIVE_TOUR_YEAR_RE = /\b(?:gira|tour)\s+(?:19|20)\d{2}\b/i;
 
+function hasUnwantedNativeTagVariant(wantTitle: string, tagText: string): boolean {
+  if (!tagText) return false;
+  const wantNorm = normalizeClassificationText(wantTitle);
+  const tagNorm = normalizeClassificationText(tagText);
+  const match = tagNorm.match(NATIVE_TAG_BAD_RE);
+  if (!match) return false;
+  return !wantNorm.includes(match[0]);
+}
+
 function hasUnwantedNativeScVariant(wantTitle: string, candidateTitle: string): boolean {
+  if (NATIVE_REDDIT_USER_RE.test(candidateTitle) && !NATIVE_REDDIT_USER_RE.test(wantTitle)) {
+    return true;
+  }
   if (!/\s[x×]\s|\bvs\.?\b/i.test(wantTitle) && /\s[x×]\s|\bvs\.?\b/i.test(candidateTitle)) {
     return true;
   }
@@ -2233,82 +2312,116 @@ function hasUnwantedNativeScVariant(wantTitle: string, candidateTitle: string): 
   return false;
 }
 
-const NATIVE_SC_STOP_TOKENS = new Set([
-  'vol',
-  'volumen',
-  'no',
-  'num',
-  'pt',
-  'part',
-  'parte',
-  'the',
-  'la',
-  'el',
-  'los',
-  'las',
-  'de',
-  'del',
-  'en',
-  'y',
-  'and',
-  'feat',
-  'ft',
-  'con',
-  'with',
-  'oficial',
+const NATIVE_BENIGN_EXTRA_TOKENS = new Set([
   'official',
+  'oficial',
   'audio',
   'video',
+  'remaster',
+  'remastered',
+  'remasterizado',
+  'remasterizada',
+  'hd',
+  'hq',
+  'flac',
+  'lossless',
+  'album',
+  'version',
+  'single',
+  'original',
+  'explicit',
+  'clean',
+  'studio',
+  'mono',
+  'stereo',
+  'lyric',
+  'lyrics',
+  'letra',
+  'music',
+  'by',
+  'from',
+  'feat',
+  'ft',
+  'edition',
+  'edicion',
+  'deluxe',
+  'anniversary',
+  'aniversario',
+  'digital',
 ]);
 
-function matchesNativeSoundCloudTitle(
+function stripTrailingTrackNumberNative(raw: string): string {
+  return raw.replace(/^\s*\d{1,3}\s*[-._)]\s+/, '').trim();
+}
+
+function isStrictNativeTrackTitleMatch(
   wantCleanTitle: string,
   itemRawTitle: string,
-  hasExpectedDuration: boolean,
+  primaryArtist: string,
 ): { matched: boolean; exact: boolean } {
-  const wantNorm = normalizeMatchKey(wantCleanTitle);
-  const itemNorm = normalizeMatchKey(cleanLyricsTrackTitle(itemRawTitle) || itemRawTitle);
-  if (!wantNorm || !itemNorm) return { matched: false, exact: false };
-  if (itemNorm === wantNorm) return { matched: true, exact: true };
+  const wantNorm = normalizeMatchKey(cleanLyricsTrackTitle(wantCleanTitle) || wantCleanTitle);
+  if (!wantNorm) return { matched: false, exact: false };
+  const artistTokenSet = new Set(
+    normalizeMatchKey(primaryArtist)
+      .split(/\s+/)
+      .filter((t) => t.length > 0),
+  );
+  const wantTokens = wantNorm.split(/\s+/).filter((t) => t.length > 0);
+  const wantTokenSet = new Set(wantTokens);
 
-  // Also test dash-separated segments (e.g., "Bad Bunny, Benito A. Martinez Ocasio - MONACO")
-  const dashSegments = itemRawTitle
+  const testSegment = (rawSeg: string): { matched: boolean; exact: boolean } => {
+    const deNum = stripTrailingTrackNumberNative(rawSeg);
+    const cleaned = cleanLyricsTrackTitle(deNum) || deNum;
+    const segNorm = normalizeMatchKey(cleaned);
+    if (!segNorm) return { matched: false, exact: false };
+    if (segNorm === wantNorm) return { matched: true, exact: true };
+
+    const segTokens = segNorm.split(/\s+/).filter((t) => t.length > 0);
+    if (segTokens.length < wantTokens.length) return { matched: false, exact: false };
+    const segTokenSet = new Set(segTokens);
+    if (!wantTokens.every((t) => segTokenSet.has(t))) {
+      return { matched: false, exact: false };
+    }
+    const extras = segTokens.filter((t) => !wantTokenSet.has(t));
+    if (extras.length === 0) return { matched: true, exact: true };
+    const allExtrasAllowed = extras.every(
+      (t) =>
+        NATIVE_BENIGN_EXTRA_TOKENS.has(t) ||
+        artistTokenSet.has(t) ||
+        /^(?:19|20)\d{2}$/.test(t),
+    );
+    return allExtrasAllowed ? { matched: true, exact: false } : { matched: false, exact: false };
+  };
+
+  // First test full title
+  const fullTest = testSegment(itemRawTitle);
+  if (fullTest.matched) return fullTest;
+
+  // Test dash-separated segments (e.g., "Coldplay - Yellow (Official Audio)")
+  // ONLY if the other dash segment is the artist or benign release metadata (reject "Title - u/User" or "Title - Cover")
+  const rawParts = itemRawTitle
     .split(/\s+[-–—]\s+/)
-    .map((seg) => normalizeMatchKey(cleanLyricsTrackTitle(seg) || seg))
+    .map((s) => s.trim())
     .filter(Boolean);
-  if (dashSegments.some((seg) => seg === wantNorm)) {
-    return { matched: true, exact: true };
-  }
-
-  if (itemNorm.length > wantNorm.length * 2.4 + 36 && !hasExpectedDuration) {
-    return { matched: false, exact: false };
-  }
-  const wantTokens = wantNorm
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && !NATIVE_SC_STOP_TOKENS.has(t));
-  const itemTokenSet = new Set(itemNorm.split(/\s+/));
-  const wantNums = wantTokens.filter((t) => /^\d+$/.test(t));
-  if (wantNums.some((n) => !itemTokenSet.has(n))) {
-    return { matched: false, exact: false };
-  }
-  if (
-    wantNorm.length >= 3 &&
-    itemNorm.length <= wantNorm.length * 2.4 + 36 &&
-    itemNorm.includes(wantNorm)
-  ) {
-    return { matched: true, exact: false };
-  }
-  const coreTokens = wantTokens.filter((t) => t.length >= 2 || /^\d+$/.test(t));
-  if (coreTokens.length >= 2 && coreTokens.every((t) => itemTokenSet.has(t))) {
-    return { matched: true, exact: false };
-  }
-  if (
-    coreTokens.length === 1 &&
-    coreTokens[0].length >= 4 &&
-    itemTokenSet.has(coreTokens[0]) &&
-    (hasExpectedDuration || itemNorm.length <= 75)
-  ) {
-    return { matched: true, exact: false };
+  if (rawParts.length >= 2) {
+    for (let i = 0; i < rawParts.length; i += 1) {
+      const segRes = testSegment(rawParts[i]);
+      if (!segRes.matched) continue;
+      const others = rawParts.filter((_, idx) => idx !== i);
+      const othersOk = others.every((other) => {
+        const oNorm = normalizeMatchKey(cleanLyricsTrackTitle(other) || other);
+        if (!oNorm) return true;
+        if (primaryArtist && artistNamesMatch(other, primaryArtist)) return true;
+        const oTokens = oNorm.split(/\s+/).filter(Boolean);
+        return oTokens.every(
+          (t) =>
+            artistTokenSet.has(t) ||
+            NATIVE_BENIGN_EXTRA_TOKENS.has(t) ||
+            /^(?:19|20)\d{2}$/.test(t),
+        );
+      });
+      if (othersOk) return segRes;
+    }
   }
   return { matched: false, exact: false };
 }
@@ -2486,22 +2599,16 @@ async function resolveSoundCloudCandidatesNative(
         }
         if (!expectedDurationSec && durMs > 460000) continue;
         if (hasUnwantedNativeScVariant(title, item.title)) continue;
-        if (!wantLiveSc && item.user?.username && hasUnwantedNativeScVariant(title, item.user.username)) {
+        if (item.user?.username && hasUnwantedNativeScVariant(title, item.user.username)) {
           continue;
         }
-        if (
-          !wantLiveSc &&
-          item.tag_list &&
-          /\b(live|directo|en\s+directo|en\s+vivo|concert|concierto|bootleg|unplugged|soundboard|fancam)\b/i.test(
-            normalizeClassificationText(item.tag_list),
-          )
-        ) {
+        if (item.tag_list && hasUnwantedNativeTagVariant(title, item.tag_list)) {
           continue;
         }
-        const titleMatch = matchesNativeSoundCloudTitle(
+        const titleMatch = isStrictNativeTrackTitleMatch(
           cleanTitle,
           item.title,
-          Boolean(expectedDurationSec && expectedDurationSec > 60),
+          primaryArtist,
         );
         if (!titleMatch.matched) continue;
 
@@ -2531,7 +2638,7 @@ async function resolveSoundCloudCandidatesNative(
           expectedDurationSec && expectedDurationSec > 60
             ? Math.abs(Math.round(durMs / 1000) - expectedDurationSec)
             : 0;
-        if (expectedDurationSec && expectedDurationSec > 60 && durDiffSec > 22) {
+        if (expectedDurationSec && expectedDurationSec > 60 && durDiffSec > 12) {
           continue;
         }
 
@@ -2565,13 +2672,29 @@ async function resolveSoundCloudCandidatesNative(
 
         let score = 0;
         if (titleMatch.exact) score += 35;
-        if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) score += 20;
-        if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) score += 12;
+        else score += 20;
+        const userCompact = itemUserNorm.replace(/\s+/g, '');
+        const artistCompact = wantArtistNorm.replace(/\s+/g, '');
+        if (
+          artistCompact &&
+          (userCompact === artistCompact ||
+            userCompact === `${artistCompact}official` ||
+            userCompact === `${artistCompact}music`)
+        ) {
+          score += 32;
+        } else if (itemUserNorm && wantArtistNorm && itemUserNorm.includes(wantArtistNorm)) {
+          score += 10;
+        }
+        if (itemPubNorm && wantArtistNorm && itemPubNorm === wantArtistNorm) {
+          score += 26;
+        } else if (itemPubNorm && wantArtistNorm && itemPubNorm.includes(wantArtistNorm)) {
+          score += 16;
+        }
         if (chosen.format?.protocol === 'progressive') score += 8;
         if (expectedDurationSec && expectedDurationSec > 60) {
-          if (durDiffSec <= 4) score += 28;
-          else if (durDiffSec <= 12) score += 16;
-          else score -= 12;
+          if (durDiffSec <= 3) score += 30;
+          else if (durDiffSec <= 7) score += 18;
+          else score += 8;
         }
 
         const isHls = chosen.format?.protocol === 'hls';
@@ -2584,11 +2707,9 @@ async function resolveSoundCloudCandidatesNative(
       }
 
       scored.sort((a, b) => b.score - a.score);
-      const strictOnly =
-        expectedDurationSec && expectedDurationSec > 60
-          ? scored.filter((s) => s.score >= 30)
-          : scored;
-      return strictOnly.length > 0 ? strictOnly : scored;
+      return expectedDurationSec && expectedDurationSec > 60
+        ? scored.filter((s) => s.score >= 42)
+        : scored;
     };
 
     let activeClientId = await getSoundCloudClientIdNative(false);
@@ -2734,6 +2855,10 @@ async function resolveAudiusCandidatesNative(
           title?: string;
           duration?: number;
           is_streamable?: boolean;
+          is_downloadable?: boolean;
+          orig_filename?: string;
+          tags?: string;
+          genre?: string;
           user?: { name?: string; handle?: string };
         }>;
       }>(
@@ -2743,25 +2868,30 @@ async function resolveAudiusCandidatesNative(
 
       if (!json?.data) continue;
 
-      const scored: Array<{ id: string; score: number }> = [];
+      const scored: Array<{
+        id: string;
+        score: number;
+        isDownloadable: boolean;
+        origExt: string;
+      }> = [];
       for (const item of json.data) {
         const durSec = Number(item.duration || 0);
         if (!item.id || !item.title || item.is_streamable === false || durSec < 60 || durSec > 600) {
           continue;
         }
         if (hasUnwantedNativeFullVariant(title, item.title)) continue;
-        if (
-          !wantLiveAud &&
-          item.user?.name &&
-          hasUnwantedNativeScVariant(title, item.user.name)
-        ) {
+        if (item.user?.name && hasUnwantedNativeScVariant(title, item.user.name)) {
+          continue;
+        }
+        if (item.tags && hasUnwantedNativeTagVariant(title, item.tags)) continue;
+        if (item.orig_filename && NATIVE_MIDI_SYNTH_RE.test(item.orig_filename) && !NATIVE_MIDI_SYNTH_RE.test(title)) {
           continue;
         }
         const stripped = stripEditorialBracketsNative(item.title) || item.title;
-        const titleMatch = matchesNativeSoundCloudTitle(
+        const titleMatch = isStrictNativeTrackTitleMatch(
           cleanTitle,
           stripped,
-          Boolean(expectedDurationSec && expectedDurationSec > 60),
+          primaryArtist,
         );
         if (!titleMatch.matched) continue;
 
@@ -2777,31 +2907,55 @@ async function resolveAudiusCandidatesNative(
 
         if (expectedDurationSec && expectedDurationSec > 60) {
           const diff = Math.abs(durSec - expectedDurationSec);
-          if (diff > 20) continue;
+          if (diff > 12) continue;
         }
 
-        let score = titleMatch.exact ? 30 : 10;
-        if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 15;
+        let score = titleMatch.exact ? 32 : 18;
+        if (normUser && wantArtistNorm && normUser === wantArtistNorm) score += 26;
+        else if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 14;
         if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
         if (expectedDurationSec && expectedDurationSec > 60) {
           const diff = Math.abs(durSec - expectedDurationSec);
           score += Math.max(0, 20 - diff);
         }
-        scored.push({ id: item.id, score });
+        const origExt = (item.orig_filename || '').toLowerCase().match(/\.(flac|wav|m4a|alac|mp3|ogg|opus)$/)?.[1] || 'mp3';
+        scored.push({
+          id: item.id,
+          score,
+          isDownloadable: Boolean(item.is_downloadable),
+          origExt,
+        });
       }
 
       scored.sort((a, b) => b.score - a.score);
-      const out: NativeAudioCandidate[] = scored.slice(0, 3).map((cand) => ({
-        url: `${host}/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
-        userAgent: 'Sonora/1.1',
-        videoId: `aud_${cand.id}`,
-        source: 'audius',
-        format: 'mp3',
-        bitrateKbps: 320,
-        qualityScore: 24,
-        ext: 'mp3',
-        mimeType: 'audio/mpeg',
-      }));
+      const out: NativeAudioCandidate[] = [];
+      for (const cand of scored.slice(0, 3)) {
+        if (cand.isDownloadable && (cand.origExt === 'flac' || cand.origExt === 'wav' || cand.origExt === 'alac' || cand.origExt === 'm4a')) {
+          const fmt: NativeAudioCandidate['format'] =
+            cand.origExt === 'flac' ? 'flac' : cand.origExt === 'wav' ? 'wav' : 'm4a';
+          out.push({
+            url: `${host}/v1/tracks/${encodeURIComponent(cand.id)}/download`,
+            userAgent: 'Sonora/1.2',
+            videoId: `aud_orig_${cand.id}`,
+            source: 'audius',
+            format: fmt,
+            qualityScore: fmt === 'flac' || fmt === 'wav' ? 42 : 34,
+            ext: fmt,
+            mimeType: fmt === 'flac' ? 'audio/flac' : fmt === 'wav' ? 'audio/wav' : 'audio/mp4',
+          });
+        }
+        out.push({
+          url: `${host}/v1/tracks/${encodeURIComponent(cand.id)}/stream`,
+          userAgent: 'Sonora/1.2',
+          videoId: `aud_${cand.id}`,
+          source: 'audius',
+          format: 'mp3',
+          bitrateKbps: 320,
+          qualityScore: 26,
+          ext: 'mp3',
+          mimeType: 'audio/mpeg',
+        });
+      }
 
       if (out.length > 0) {
         nativeAudiusCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: out });
@@ -2828,10 +2982,10 @@ const nativeIaCandidatesCache = new Map<
 const inflightIaCandidates = new Map<string, Promise<NativeAudioCandidate[]>>();
 
 const IA_JUNK_REGEX =
-  /\b(audiobook|audio\s*book|podcast|radio\s*show|programa|especial|lecture|sermon|interview|entrevista|talk|news|commentary|spoken\s*word|chapter|capitulo|book|libro|comedy|standup|speech|discurso|webinar|course|curso|dj\s*set|mixtape|full\s*album|album\s*completo|compilation|greatest\s*hits)\b/i;
+  /\b(audiobook|audio\s*book|podcast|radio\s*show|programa|especial|lecture|sermon|interview|entrevista|talk|news|commentary|spoken\s*word|chapter|capitulo|book|libro|comedy|standup|speech|discurso|webinar|course|curso|dj\s*set|mixtape|full\s*album|album\s*completo|compilation|greatest\s*hits|midi\s+collection|chiptune\s+archive|soundfont)\b/i;
 
 const IA_FILE_BAD_REGEX =
-  /\b(sample|preview|excerpt|clip|snippet|teaser|demo|loop|ringtone|karaoke|instrumental|acapella|a\s*cappella|commentary|intro|outro|skit|interview|entrevista|talk|spoken|chapter)\b/i;
+  /\b(sample|preview|excerpt|clip|snippet|teaser|demo|loop|ringtone|karaoke|instrumental|acapella|a\s*cappella|commentary|intro|outro|skit|interview|entrevista|talk|spoken|chapter|midi|mid|8-?\s*bit|16-?\s*bit|chiptune|musescore|lilypond|timidity|fluidsynth|synthesia|cover|reddit|backing\s*track|minus\s*one)\b/i;
 
 async function resolveInternetArchiveCandidatesNative(
   title: string,
@@ -2865,28 +3019,30 @@ async function resolveInternetArchiveCandidatesNative(
       const safeTitle = cleanTitle.replace(/["'()\\]/g, ' ').trim();
       const safeArtist = primaryArtist.replace(/["'()\\]/g, ' ').trim();
       const excl =
-        '-collection:librivoxaudio -collection:podcasts -collection:spokenword -collection:audio_bookspoetry -collection:radioprograms -collection:oldtimeradio -collection:newsandpublicaffairs -collection:audio_religion -collection:etree -collection:Live_Music -collection:audio_tech -collection:music_live -collection:78rpm -collection:GeorgeBlood';
-      const queryExpr = safeArtist
+        '-collection:librivoxaudio -collection:podcasts -collection:spokenword -collection:audio_bookspoetry -collection:radioprograms -collection:oldtimeradio -collection:newsandpublicaffairs -collection:audio_religion -collection:etree -collection:Live_Music -collection:audio_tech -collection:music_live -collection:78rpm -collection:GeorgeBlood -collection:midi -collection:chiptunes';
+      const searchIa = async (queryExpr: string) => {
+        const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
+          queryExpr,
+        )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=collection&fl[]=downloads&rows=10&output=json`;
+        const json = await fetchJsonSafe<{
+          response?: {
+            docs?: Array<{
+              identifier?: string;
+              title?: string;
+              creator?: string | string[];
+              subject?: string | string[];
+              collection?: string | string[];
+              downloads?: number;
+            }>;
+          };
+        }>(searchUrl, { timeoutMs: 2800 });
+        return json?.response?.docs ?? [];
+      };
+
+      const strictQuery = safeArtist
         ? `mediatype:audio AND ("${safeTitle}") AND ("${safeArtist}") ${excl}`
         : `mediatype:audio AND ("${safeTitle}") ${excl}`;
-      const searchUrl = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
-        queryExpr,
-      )}&fl[]=identifier&fl[]=title&fl[]=creator&fl[]=subject&fl[]=collection&fl[]=downloads&rows=8&output=json`;
-
-      const json = await fetchJsonSafe<{
-        response?: {
-          docs?: Array<{
-            identifier?: string;
-            title?: string;
-            creator?: string | string[];
-            subject?: string | string[];
-            collection?: string | string[];
-            downloads?: number;
-          }>;
-        };
-      }>(searchUrl, { timeoutMs: 2800 });
-
-      const docs = json?.response?.docs ?? [];
+      const docs = await searchIa(strictQuery);
       if (docs.length === 0) {
         nativeIaCandidatesCache.set(cacheKey, { ts: Date.now(), candidates: [] });
         return [];
@@ -2978,7 +3134,7 @@ async function resolveInternetArchiveCandidatesNative(
         for (const f of meta.files) {
           if (!f.name || f.name.startsWith('__') || f.name.includes('_spectrogram')) continue;
           const lowerName = f.name.toLowerCase();
-          const extMatch = lowerName.match(/\.(flac|m4a|alac|mp3|ogg|opus|aac)$/);
+          const extMatch = lowerName.match(/\.(flac|wav|m4a|alac|mp3|ogg|opus|aac)$/);
           if (!extMatch) continue;
           const rawExt = extMatch[1];
 
@@ -2993,10 +3149,10 @@ async function resolveInternetArchiveCandidatesNative(
             continue;
           }
 
-          const titleMatch = matchesNativeSoundCloudTitle(
+          const titleMatch = isStrictNativeTrackTitleMatch(
             cleanTitle,
             fileTitle,
-            Boolean(expectedDurationSec && expectedDurationSec > 60),
+            primaryArtist,
           );
           if (!titleMatch.matched) continue;
 
@@ -3019,7 +3175,7 @@ async function resolveInternetArchiveCandidatesNative(
             else durSec = parseFloat(f.length) || 0;
           }
           if (durSec < 60 || durSec > 600) continue;
-          if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 20) {
+          if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 12) {
             continue;
           }
 
@@ -3035,25 +3191,30 @@ async function resolveInternetArchiveCandidatesNative(
             format = 'flac';
             ext = 'flac';
             mimeType = 'audio/flac';
-            qScore = 40;
+            qScore = 42;
+          } else if (rawExt === 'wav') {
+            format = 'wav';
+            ext = 'wav';
+            mimeType = 'audio/wav';
+            qScore = 42;
           } else if (rawExt === 'm4a' || rawExt === 'alac' || rawExt === 'aac') {
             format = 'm4a';
             ext = 'm4a';
             mimeType = 'audio/mp4';
-            qScore = 30;
+            qScore = rawExt === 'alac' || estBitrate >= 256 ? 34 : 30;
           } else if (rawExt === 'mp3') {
             format = 'mp3';
             ext = 'mp3';
             mimeType = 'audio/mpeg';
             if (estBitrate >= 256) qScore = 26;
             else if (estBitrate >= 192) qScore = 18;
-            else if (estBitrate >= 128) qScore = 10;
+            else if (estBitrate >= 128) qScore = 14;
             else qScore = 4;
           } else if (rawExt === 'ogg' || rawExt === 'opus') {
             format = rawExt === 'opus' ? 'opus' : 'ogg';
             ext = rawExt;
             mimeType = 'audio/ogg';
-            qScore = 14;
+            qScore = estBitrate >= 160 ? 18 : 14;
           }
 
           let score = qScore;
@@ -3113,6 +3274,470 @@ async function resolveInternetArchiveCandidatesNative(
   return run;
 }
 
+const nativePeerTubeCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+const nativeBandcampCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+const nativeFunkwhaleCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+const nativeWikimediaCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+
+function decodeHtmlAttrsSimple(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function isWantLiveTrack(rawTitle: string): boolean {
+  return /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|mtv\s+unplugged|tiny\s+desk|bootleg|acustico|acustica|acoustic|sesion|sesiones|session|sessions|kexp|bbc\s+sessions?)\b/i.test(
+    normalizeClassificationText(rawTitle),
+  );
+}
+
+async function resolvePeerTubeCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(title);
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativePeerTubeCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 25 * 60 * 1000) return c.candidates;
+  }
+  try {
+    const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const json = await fetchJsonSafe<{
+      data?: Array<{
+        uuid?: string;
+        name?: string;
+        duration?: number;
+        category?: { id?: number; label?: string };
+        channel?: { displayName?: string };
+        account?: { host?: string };
+      }>;
+    }>(
+      `https://sepiasearch.org/api/v1/search/videos?search=${encodeURIComponent(query)}&count=12`,
+      { timeoutMs: 2600 },
+    );
+    const wantArtistNorm = normalizeMatchKey(primaryArtist);
+    const picked = (json?.data ?? [])
+      .filter((v) => {
+        const dur = Number(v.duration || 0);
+        if (!v.uuid || !v.account?.host || !v.name || dur < 55 || dur > 600) return false;
+        if (hasUnwantedNativeFullVariant(title, v.name)) return false;
+        if (v.channel?.displayName && hasUnwantedNativeScVariant(title, v.channel.displayName)) {
+          return false;
+        }
+        const tm = isStrictNativeTrackTitleMatch(cleanTitle, v.name, primaryArtist);
+        if (!tm.matched) return false;
+        const normName = normalizeMatchKey(v.name);
+        const chRaw = v.channel?.displayName || '';
+        const normCh = normalizeMatchKey(chRaw);
+        if (
+          wantArtistNorm &&
+          !normName.includes(wantArtistNorm) &&
+          !normCh.includes(wantArtistNorm) &&
+          !(chRaw && artistNamesMatch(chRaw, primaryArtist))
+        ) {
+          return false;
+        }
+        if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(dur - expectedDurationSec) > 12) {
+          return false;
+        }
+        return true;
+      })
+      .slice(0, 3);
+
+    const out: NativeAudioCandidate[] = [];
+    await Promise.all(
+      picked.map(async (v) => {
+        const host = v.account!.host!;
+        const det = await fetchJsonSafe<{
+          files?: Array<{
+            fileUrl?: string;
+            fileDownloadUrl?: string;
+            size?: number;
+            resolution?: { id?: number; label?: string };
+          }>;
+          streamingPlaylists?: Array<{
+            playlistUrl?: string;
+            files?: Array<{
+              fileUrl?: string;
+              fileDownloadUrl?: string;
+              size?: number;
+              resolution?: { id?: number; label?: string };
+            }>;
+          }>;
+        }>(`https://${host}/api/v1/videos/${encodeURIComponent(v.uuid!)}`, { timeoutMs: 2600 });
+        if (!det) return;
+        const dur = Number(v.duration || 0);
+        const allFiles = [
+          ...(det.files ?? []),
+          ...(det.streamingPlaylists ?? []).flatMap((p) => p.files ?? []),
+        ].filter((f) => (f.fileDownloadUrl || f.fileUrl || '').startsWith('https://'));
+
+        const audioOnly = allFiles.find((f) => (f.resolution?.id ?? 999) === 0);
+        if (audioOnly) {
+          const u = audioOnly.fileDownloadUrl || audioOnly.fileUrl!;
+          const br = audioOnly.size && dur > 0 ? Math.round((audioOnly.size * 8) / (dur * 1000)) : 192;
+          out.push({
+            url: u,
+            userAgent: 'Sonora/1.2',
+            videoId: `pt_aud_${v.uuid}`,
+            source: 'peertube',
+            format: 'mp4',
+            bitrateKbps: br,
+            qualityScore: br >= 192 ? 22 : 16,
+            durationSec: dur,
+            ext: 'mp4',
+            mimeType: 'audio/mp4',
+          });
+          return;
+        }
+        const sortedFiles = allFiles.sort((a, b) => (a.resolution?.id ?? 999) - (b.resolution?.id ?? 999));
+        if (sortedFiles[0]) {
+          const u = sortedFiles[0].fileDownloadUrl || sortedFiles[0].fileUrl!;
+          out.push({
+            url: u,
+            userAgent: 'Sonora/1.2',
+            videoId: `pt_mp4_${v.uuid}`,
+            source: 'peertube',
+            format: 'mp4',
+            qualityScore: 12,
+            durationSec: dur,
+            ext: 'mp4',
+            mimeType: 'video/mp4',
+          });
+          return;
+        }
+        const hlsUrl = det.streamingPlaylists?.find((p) => p.playlistUrl?.startsWith('https://'))?.playlistUrl;
+        if (hlsUrl) {
+          out.push({
+            url: hlsUrl,
+            userAgent: 'Sonora/1.2',
+            videoId: `pt_hls_${v.uuid}`,
+            source: 'peertube',
+            format: 'aac-hls',
+            qualityScore: 10,
+            durationSec: dur,
+            ext: 'm3u8',
+            mimeType: 'application/vnd.apple.mpegurl',
+          });
+        }
+      }),
+    );
+
+    nativePeerTubeCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveBandcampCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(title);
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativeBandcampCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 30 * 60 * 1000) return c.candidates;
+  }
+  try {
+    const query = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const searchRes = await httpRequestText('https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'SonoraMusicApp/1.2' },
+      body: JSON.stringify({ search_text: query, search_filter: 't', full_page: false, fan_id: null }),
+      timeoutMs: 2600,
+    });
+    if (!searchRes.ok || !searchRes.text) return [];
+    const parsed = JSON.parse(searchRes.text) as {
+      auto?: {
+        results?: Array<{
+          type?: string;
+          id?: number;
+          name?: string;
+          band_name?: string;
+          item_url_path?: string;
+        }>;
+      };
+    };
+    const wantArtistNorm = normalizeMatchKey(primaryArtist);
+    const hits = (parsed.auto?.results ?? [])
+      .filter((r) => {
+        if (r.type !== 't' || !r.item_url_path || !r.name) return false;
+        if (!/^https:\/\/[a-z0-9.-]+\.bandcamp\.com\/track\//i.test(r.item_url_path)) return false;
+        if (hasUnwantedNativeFullVariant(title, r.name)) return false;
+        if (r.band_name && hasUnwantedNativeScVariant(title, r.band_name)) return false;
+        const tm = isStrictNativeTrackTitleMatch(cleanTitle, r.name, primaryArtist);
+        if (!tm.matched) return false;
+        if (wantArtistNorm) {
+          if (!r.band_name) return false;
+          const bn = normalizeMatchKey(r.band_name);
+          if (!bn.includes(wantArtistNorm) && !artistNamesMatch(r.band_name, primaryArtist)) return false;
+        }
+        return true;
+      })
+      .slice(0, 2);
+
+    const out: NativeAudioCandidate[] = [];
+    for (const hit of hits) {
+      const page = await httpRequestText(hit.item_url_path!, {
+        headers: { 'User-Agent': 'SonoraMusicApp/1.2' },
+        timeoutMs: 2800,
+      });
+      if (!page.ok || !page.text) continue;
+      const m = page.text.match(/data-tralbum="([^"]+)"/);
+      if (!m?.[1]) continue;
+      try {
+        const tralbum = JSON.parse(decodeHtmlAttrsSimple(m[1])) as {
+          trackinfo?: Array<{
+            title?: string;
+            duration?: number;
+            file?: Record<string, string | undefined>;
+          }>;
+        };
+        const ti = tralbum.trackinfo?.[0];
+        const streamUrl = ti?.file?.['mp3-128'] || ti?.file?.['mp3-v0'] || Object.values(ti?.file ?? {}).find((u) => typeof u === 'string' && u.startsWith('https://'));
+        const durSec = Math.round(Number(ti?.duration || 0));
+        if (!streamUrl || !streamUrl.startsWith('https://') || durSec < 55 || durSec > 600) continue;
+        if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 12) continue;
+        out.push({
+          url: streamUrl,
+          userAgent: 'Sonora/1.2',
+          videoId: `bc_${hit.id || 'tr'}`,
+          source: 'bandcamp',
+          format: 'mp3',
+          bitrateKbps: 128,
+          qualityScore: 14,
+          durationSec: durSec,
+          ext: 'mp3',
+          mimeType: 'audio/mpeg',
+        });
+      } catch {
+        // Ignore malformed tralbum
+      }
+    }
+    nativeBandcampCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveFunkwhaleCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(title);
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativeFunkwhaleCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 30 * 60 * 1000) return c.candidates;
+  }
+  const hosts = ['https://tanukitunes.com'];
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const out: NativeAudioCandidate[] = [];
+  for (const host of hosts) {
+    try {
+      const json = await fetchJsonSafe<{
+        results?: Array<{
+          title?: string;
+          artist?: { name?: string };
+          listen_url?: string;
+          uploads?: Array<{
+            uuid?: string;
+            listen_url?: string;
+            duration?: number;
+            bitrate?: number;
+            mimetype?: string;
+            extension?: string;
+          }>;
+        }>;
+      }>(
+        `${host}/api/v1/tracks/?q=${encodeURIComponent(primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle)}&playable=true&page_size=8`,
+        { timeoutMs: 2600 },
+      );
+      for (const tr of json?.results ?? []) {
+        if (!tr.title || !tr.uploads?.length) continue;
+        if (hasUnwantedNativeFullVariant(title, tr.title)) continue;
+        if (tr.artist?.name && hasUnwantedNativeScVariant(title, tr.artist.name)) continue;
+        const tm = isStrictNativeTrackTitleMatch(cleanTitle, tr.title, primaryArtist);
+        if (!tm.matched) continue;
+        const artistName = tr.artist?.name || '';
+        if (wantArtistNorm && !normalizeMatchKey(artistName).includes(wantArtistNorm) && !(artistName && artistNamesMatch(artistName, primaryArtist))) {
+          continue;
+        }
+        for (const u of tr.uploads) {
+          const durSec = Math.round(Number(u.duration || 0));
+          if (durSec < 55 || durSec > 600) continue;
+          if (expectedDurationSec && expectedDurationSec > 60 && Math.abs(durSec - expectedDurationSec) > 12) continue;
+          const lu = u.listen_url || tr.listen_url || '';
+          if (!lu) continue;
+          const fullUrl = lu.startsWith('http') ? lu : `${host}${lu}`;
+          const ext = (u.extension || 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const kbps = Math.round((u.bitrate || 0) / 1000);
+          let format: NativeAudioCandidate['format'] = 'mp3';
+          let qScore = 14;
+          if (ext === 'flac' || /flac/i.test(u.mimetype || '')) {
+            format = 'flac';
+            qScore = 42;
+          } else if (ext === 'wav' || /wav/i.test(u.mimetype || '')) {
+            format = 'wav';
+            qScore = 42;
+          } else if (ext === 'm4a' || ext === 'alac' || /mp4|aac/i.test(u.mimetype || '')) {
+            format = 'm4a';
+            qScore = kbps >= 256 ? 34 : 30;
+          } else if (ext === 'ogg' || ext === 'opus' || /ogg|opus/i.test(u.mimetype || '')) {
+            format = ext === 'opus' ? 'opus' : 'ogg';
+            qScore = kbps >= 160 ? 18 : 14;
+          } else {
+            format = 'mp3';
+            qScore = kbps >= 256 ? 26 : kbps >= 192 ? 18 : kbps >= 128 ? 14 : 4;
+          }
+          out.push({
+            url: fullUrl,
+            userAgent: 'Sonora/1.2',
+            videoId: `fw_${u.uuid || 'tr'}`,
+            source: 'funkwhale',
+            format,
+            bitrateKbps: kbps > 0 ? kbps : undefined,
+            qualityScore: qScore,
+            durationSec: durSec,
+            ext: ext || 'mp3',
+            mimeType: u.mimetype || 'audio/mpeg',
+          });
+        }
+      }
+    } catch {
+      // Ignore host error
+    }
+  }
+  nativeFunkwhaleCache.set(cacheKey, { ts: Date.now(), candidates: out });
+  return out;
+}
+
+async function resolveWikimediaCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(title);
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativeWikimediaCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 30 * 60 * 1000) return c.candidates;
+  }
+  try {
+    const q = `filetype:audio ${primaryArtist ? `${primaryArtist} ` : ''}${cleanTitle}`;
+    const json = await fetchJsonSafe<{
+      query?: {
+        pages?: Record<
+          string,
+          {
+            pageid?: number;
+            title?: string;
+            imageinfo?: Array<{
+              url?: string;
+              mime?: string;
+              size?: number;
+              duration?: number;
+              metadata?: Array<{ name?: string; value?: unknown }>;
+              extmetadata?: Record<string, { value?: string }>;
+            }>;
+          }
+        >;
+      };
+    }>(
+      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(q)}&gsrlimit=6&prop=imageinfo&iiprop=url|mime|size|metadata|extmetadata&format=json`,
+      {
+        headers: { 'User-Agent': 'SonoraPlayer/1.2 (https://github.com/LordDrackmatt/Sonora)' },
+        timeoutMs: 2600,
+      },
+    );
+    const out: NativeAudioCandidate[] = [];
+    const wantArtistNorm = normalizeMatchKey(primaryArtist);
+    for (const page of Object.values(json?.query?.pages ?? {})) {
+      const info = page.imageinfo?.[0];
+      if (!info?.url || !info.url.startsWith('https://')) continue;
+      const rawTitle = (page.title || '').replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+      const descBlob = `${rawTitle} ${info.extmetadata?.ImageDescription?.value || ''} ${info.extmetadata?.ObjectName?.value || ''} ${info.extmetadata?.Categories?.value || ''} ${info.extmetadata?.Artist?.value || ''}`;
+      if (NATIVE_MIDI_SYNTH_RE.test(descBlob) && !NATIVE_MIDI_SYNTH_RE.test(title)) continue;
+      if (hasUnwantedNativeFullVariant(title, descBlob)) continue;
+      const tm = isStrictNativeTrackTitleMatch(cleanTitle, rawTitle, primaryArtist);
+      if (!tm.matched) continue;
+      if (wantArtistNorm && !normalizeMatchKey(rawTitle).includes(wantArtistNorm)) continue;
+      const mime = (info.mime || '').toLowerCase();
+      if (!mime.startsWith('audio/') && mime !== 'application/ogg') continue;
+      if (/midi/i.test(mime)) continue;
+      let durSec = Number(info.duration || 0);
+      if (!(durSec > 0) && Array.isArray(info.metadata)) {
+        const lenEntry = info.metadata.find((m) => m.name === 'length' || m.name === 'duration');
+        if (lenEntry?.value != null) durSec = Number(lenEntry.value) || 0;
+      }
+      if (expectedDurationSec && expectedDurationSec > 45) {
+        if (!(durSec > 0) || Math.abs(durSec - expectedDurationSec) > 15) continue;
+      }
+      const extMatch = info.url.toLowerCase().match(/\.(flac|wav|ogg|opus|mp3|m4a)$/);
+      const ext = extMatch?.[1] || 'ogg';
+      let format: NativeAudioCandidate['format'] = 'ogg';
+      let qScore = 16;
+      if (ext === 'flac' || mime.includes('flac')) {
+        format = 'flac';
+        qScore = 42;
+      } else if (ext === 'wav' || mime.includes('wav')) {
+        format = 'wav';
+        qScore = 42;
+      } else if (ext === 'mp3' || mime.includes('mpeg')) {
+        format = 'mp3';
+        qScore = 18;
+      } else if (ext === 'opus' || mime.includes('opus')) {
+        format = 'opus';
+        qScore = 18;
+      } else if (ext === 'm4a') {
+        format = 'm4a';
+        qScore = 30;
+      }
+      out.push({
+        url: info.url,
+        userAgent: 'SonoraPlayer/1.2 (https://github.com/LordDrackmatt/Sonora)',
+        videoId: `wm_${page.pageid || 'file'}`,
+        source: 'wikimedia',
+        format,
+        qualityScore: qScore,
+        durationSec: durSec > 0 ? Math.round(durSec) : undefined,
+        ext,
+        mimeType: mime,
+      });
+    }
+    nativeWikimediaCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function sortCandidatesByQuality(list: NativeAudioCandidate[]): NativeAudioCandidate[] {
   const seen = new Set<string>();
   const unique: NativeAudioCandidate[] = [];
@@ -3123,11 +3748,27 @@ function sortCandidatesByQuality(list: NativeAudioCandidate[]): NativeAudioCandi
     }
   }
   return unique.sort((a, b) => {
-    const aHls = a.videoId.startsWith('sc_hls_') ? 1 : 0;
-    const bHls = b.videoId.startsWith('sc_hls_') ? 1 : 0;
+    const aHls = a.videoId.startsWith('sc_hls_') || a.videoId.startsWith('pt_hls_') ? 1 : 0;
+    const bHls = b.videoId.startsWith('sc_hls_') || b.videoId.startsWith('pt_hls_') ? 1 : 0;
     if (aHls !== bHls) return aHls - bHls;
     return (b.qualityScore ?? 12) - (a.qualityScore ?? 12);
   });
+}
+
+async function resolveDeepOpenArchivesNative(
+  title: string,
+  artist: string,
+  durationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  const [ia, pt, bc, fw, wm] = await Promise.all([
+    resolveInternetArchiveCandidatesNative(title, artist, durationSec, forceRefresh),
+    resolvePeerTubeCandidatesNative(title, artist, durationSec, forceRefresh),
+    resolveBandcampCandidatesNative(title, artist, durationSec, forceRefresh),
+    resolveFunkwhaleCandidatesNative(title, artist, durationSec, forceRefresh),
+    resolveWikimediaCandidatesNative(title, artist, durationSec, forceRefresh),
+  ]);
+  return sortCandidatesByQuality([...ia, ...fw, ...wm, ...bc, ...pt]);
 }
 
 export async function resolveBestDownloadableAudioNative(
@@ -3136,14 +3777,22 @@ export async function resolveBestDownloadableAudioNative(
   durationSec?: number,
 ): Promise<NativeAudioCandidate | null> {
   if (!title.trim()) return null;
-  const [ia, aud, sc] = await Promise.all([
+  const [ia, aud, sc, pt, bc, fw, wm] = await Promise.all([
     resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, false),
     resolveAudiusCandidatesNative(title, artist || '', durationSec, false),
     resolveSoundCloudCandidatesNative(title, artist || '', durationSec, false),
+    resolvePeerTubeCandidatesNative(title, artist || '', durationSec, false),
+    resolveBandcampCandidatesNative(title, artist || '', durationSec, false),
+    resolveFunkwhaleCandidatesNative(title, artist || '', durationSec, false),
+    resolveWikimediaCandidatesNative(title, artist || '', durationSec, false),
   ]);
   const downloadable = sortCandidatesByQuality([
     ...ia,
+    ...fw,
+    ...wm,
     ...aud,
+    ...bc,
+    ...pt.filter((c) => !c.videoId.startsWith('pt_hls_')),
     ...sc.filter((c) => !c.videoId.startsWith('sc_hls_')),
   ]);
   if (downloadable.length > 0) return downloadable[0];
@@ -3163,7 +3812,7 @@ export async function resolveAltDirectAudioCandidatesNative(
   let scResult: NativeAudioCandidate[] = [];
   let audResult: NativeAudioCandidate[] = [];
 
-  // Return IMMEDIATELY as soon as either fast source (Audius or SoundCloud) finds a studio match — 0ms IA stall!
+  // Tier 1: return IMMEDIATELY as soon as either fast source (Audius or SoundCloud) finds a studio match — 0ms stall!
   const first = await new Promise<'sc' | 'aud' | 'done'>((resolve) => {
     let scDone = false;
     let audDone = false;
@@ -3204,14 +3853,8 @@ export async function resolveAltDirectAudioCandidatesNative(
     return sortCandidatesByQuality([...audResult, ...scResult]);
   }
 
-  // Only fall back to slower Internet Archive if both Audius & SoundCloud returned empty
-  const iaCandidates = await resolveInternetArchiveCandidatesNative(
-    title,
-    artist || '',
-    durationSec,
-    forceRefresh,
-  );
-  return sortCandidatesByQuality(iaCandidates);
+  // Tier 2: search ALL open-source archives in parallel (IA, PeerTube, Bandcamp, Funkwhale, Wikimedia)
+  return resolveDeepOpenArchivesNative(title, artist || '', durationSec, forceRefresh);
 }
 
 export async function resolveNativeDirectAudioCandidates(
@@ -3440,13 +4083,13 @@ export async function resolveNativeDirectAudioCandidates(
   }
 
   if (title) {
-    const iaCandidates = await resolveInternetArchiveCandidatesNative(
+    const deep = await resolveDeepOpenArchivesNative(
       title,
       artist || '',
       durationSec,
       forceRefresh,
     );
-    pushUnique(sortCandidatesByQuality(iaCandidates));
+    pushUnique(deep);
   }
 
   return collected;
