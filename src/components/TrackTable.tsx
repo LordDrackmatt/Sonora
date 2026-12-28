@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   Disc3,
   Download,
@@ -12,7 +13,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import type { Playlist, Track } from '../types/music';
+import type { Playlist, Track, TrackPlaybackError } from '../types/music';
 import { formatDurationMs } from '../lib/formatters';
 import { CoverImage } from './CoverImage';
 
@@ -31,6 +32,8 @@ interface TrackTableProps {
   onOpenArtist?: (artistName: string) => void;
   onOpenAlbum?: (albumName: string, artistName?: string, albumId?: string) => void;
   onDownloadTrack?: (track: Track) => void;
+  trackErrors?: Record<string, TrackPlaybackError>;
+  onInspectTrackError?: (err: TrackPlaybackError) => void;
   inlineEntityLinks?: boolean;
   showAlbumColumn?: boolean;
   emptyMessage?: string;
@@ -51,6 +54,8 @@ export function TrackTable({
   onOpenArtist,
   onOpenAlbum,
   onDownloadTrack,
+  trackErrors,
+  onInspectTrackError,
   inlineEntityLinks = true,
   showAlbumColumn = true,
   emptyMessage = 'No hay canciones en esta lista todavía.',
@@ -109,6 +114,7 @@ export function TrackTable({
           const isCurrent = track.id === currentTrackId;
           const isLiked = favoriteIds.has(track.id);
           const menuOpen = openMenuIdx === idx;
+          const trackError = trackErrors?.[track.id];
 
           return (
             <div
@@ -177,7 +183,11 @@ export function TrackTable({
                       else onPlayTrack(track, tracks);
                     }}
                     className={`text-sm font-medium truncate block text-left w-full hover:underline ${
-                      isCurrent ? 'text-[#1db954]' : 'text-white'
+                      isCurrent
+                        ? 'text-[#1db954]'
+                        : trackError
+                          ? 'text-amber-200'
+                          : 'text-white'
                     }`}
                   >
                     {track.title || 'Pista sin título'}
@@ -231,6 +241,21 @@ export function TrackTable({
 
               {/* Actions + Duration */}
               <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+                {trackError && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInspectTrackError?.(trackError);
+                    }}
+                    title="Ver motivo del error"
+                    aria-label={`Ver error de ${track.title}`}
+                    className="w-6 h-6 rounded-full bg-amber-500/20 hover:bg-amber-500/35 text-amber-400 flex items-center justify-center shrink-0 transition-colors"
+                  >
+                    <AlertCircle className="w-4 h-4 stroke-[2.2]" />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => onToggleFavorite(track)}
