@@ -125,12 +125,16 @@ export async function fetchFullTrackVideoIds(
   title: string,
   artist: string,
   durationSec?: number,
+  album?: string,
 ): Promise<string[]> {
   if (hasBackendServer()) {
     try {
       const params = new URLSearchParams({ title, artist });
       if (durationSec && durationSec > 35) {
         params.set('durationSec', String(Math.round(durationSec)));
+      }
+      if (album && album.trim()) {
+        params.set('album', album.trim().slice(0, 140));
       }
       const resp = await fetch(apiUrl(`/api/catalog/full-track?${params.toString()}`), {
         signal: AbortSignal.timeout(4800),
@@ -147,13 +151,14 @@ export async function fetchFullTrackVideoIds(
     if (!isNativeApp()) return [];
   }
 
-  return resolveFullTrackNative(title, artist, durationSec);
+  return resolveFullTrackNative(title, artist, durationSec, album);
 }
 
 export function buildTrackStreamUrl(opts: {
   videoIds?: string[];
   title: string;
   artist: string;
+  album?: string;
   durationSec?: number;
   mode: 'full' | 'fallback' | 'auto';
   fallbackUrl?: string;
@@ -164,6 +169,9 @@ export function buildTrackStreamUrl(opts: {
   }
   params.set('title', opts.title);
   params.set('artist', opts.artist);
+  if (opts.album && opts.album.trim()) {
+    params.set('album', opts.album.trim().slice(0, 140));
+  }
   if (opts.durationSec && opts.durationSec > 0) {
     params.set('durationSec', String(Math.round(opts.durationSec)));
   }
@@ -180,6 +188,7 @@ export async function resolveTrackStreamOnServer(
   artist: string,
   durationSec?: number,
   fallbackUrl?: string,
+  album?: string,
 ): Promise<{
   hasFull: boolean;
   hasFallback: boolean;
@@ -190,6 +199,9 @@ export async function resolveTrackStreamOnServer(
   try {
     const params = new URLSearchParams({ title, artist });
     if (videoIds.length > 0) params.set('ids', videoIds.slice(0, 3).join(','));
+    if (album && album.trim()) {
+      params.set('album', album.trim().slice(0, 140));
+    }
     if (durationSec && durationSec > 0) {
       params.set('durationSec', String(Math.round(durationSec)));
     }
@@ -227,8 +239,9 @@ export async function prefetchTrackStreamOnServer(
   title: string,
   artist: string,
   durationSec?: number,
+  album?: string,
 ): Promise<{ hasFull: boolean; hasFallback: boolean }> {
-  const res = await resolveTrackStreamOnServer(videoIds, title, artist, durationSec);
+  const res = await resolveTrackStreamOnServer(videoIds, title, artist, durationSec, undefined, album);
   return { hasFull: res.hasFull, hasFallback: res.hasFallback };
 }
 
@@ -244,10 +257,11 @@ export async function fetchAltTrackDirectAudioCandidates(
   artist: string,
   durationSec?: number,
   forceRefresh = false,
+  album?: string,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNativeApp() || !title.trim()) return [];
   try {
-    return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec, forceRefresh);
+    return await resolveAltDirectAudioCandidatesNative(title, artist, durationSec, forceRefresh, album);
   } catch {
     return [];
   }
@@ -257,11 +271,12 @@ export async function resolveBestDownloadableAudio(
   title: string,
   artist: string,
   durationSec?: number,
+  album?: string,
 ): Promise<NativeAudioCandidate | null> {
   if (!title.trim()) return null;
   if (isNativeApp()) {
     try {
-      return await resolveBestDownloadableAudioNative(title, artist, durationSec);
+      return await resolveBestDownloadableAudioNative(title, artist, durationSec, album);
     } catch {
       return null;
     }
@@ -272,12 +287,16 @@ export async function resolveBestDownloadableAudio(
 export function getDownloadTrackUrl(opts: {
   title: string;
   artist: string;
+  album?: string;
   durationSec?: number;
 }): string {
   const params = new URLSearchParams({
     title: opts.title,
     artist: opts.artist,
   });
+  if (opts.album && opts.album.trim()) {
+    params.set('album', opts.album.trim().slice(0, 140));
+  }
   if (opts.durationSec && opts.durationSec > 35) {
     params.set('durationSec', String(Math.round(opts.durationSec)));
   }
