@@ -77,6 +77,7 @@ export function FullscreenPlayer({
 }: FullscreenPlayerProps) {
   const [mobileShowLyrics, setMobileShowLyrics] = useState(false);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
+  const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const progressPct = durationSec > 0 ? Math.min(100, (positionSec / durationSec) * 100) : 0;
 
   const syncedLines =
@@ -94,8 +95,15 @@ export function FullscreenPlayer({
 
   useEffect(() => {
     if (activeLyricIndex < 0) return;
-    activeLyricRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [activeLyricIndex]);
+    const el = activeLyricRef.current;
+    const scroller = lyricsScrollRef.current;
+    if (!el || !scroller) return;
+    const elRect = el.getBoundingClientRect();
+    const sRect = scroller.getBoundingClientRect();
+    const targetTop =
+      scroller.scrollTop + (elRect.top - sRect.top) - sRect.height / 2 + elRect.height / 2;
+    scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  }, [activeLyricIndex, mobileShowLyrics]);
 
   return (
     <div className="fixed inset-0 z-50 bg-[#0b0d0e] flex flex-col justify-between p-6 md:p-12 overflow-hidden">
@@ -187,9 +195,10 @@ export function FullscreenPlayer({
         </div>
 
         <div
+          ref={lyricsScrollRef}
           className={`${
             mobileShowLyrics ? 'flex' : 'hidden lg:flex'
-          } flex-col justify-start max-h-[420px] overflow-y-auto space-y-4 pr-4`}
+          } flex-col justify-start max-h-full lg:max-h-[60vh] overflow-y-auto space-y-3 pr-3 min-h-0`}
         >
           {track.source === 'radio' || track.source === 'podcast' ? (
             <div className="space-y-3 my-auto">
@@ -202,13 +211,21 @@ export function FullscreenPlayer({
             </div>
           ) : syncedLines.length > 0 ? (
             <>
-              {onAdjustLyricsOffset && (
-                <div className="flex items-center justify-between gap-2 pb-1">
-                  <span className="text-xs text-white/60">
-                    Ajuste letra: {lyricsOffsetSec > 0 ? '+' : ''}
-                    {lyricsOffsetSec.toFixed(1)}s
-                  </span>
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1db954]">
+                  <span
+                    className={`w-2 h-2 rounded-full bg-[#1db954] ${
+                      isPlaying ? 'animate-pulse' : 'opacity-50'
+                    }`}
+                  />
+                  Letra sincronizada
+                </span>
+                {onAdjustLyricsOffset && (
                   <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-white/60 font-mono-tabular">
+                      {lyricsOffsetSec > 0 ? '+' : ''}
+                      {lyricsOffsetSec.toFixed(1)}s
+                    </span>
                     <button
                       type="button"
                       onClick={() => onAdjustLyricsOffset(-0.5)}
@@ -224,18 +241,26 @@ export function FullscreenPlayer({
                       +0.5s
                     </button>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
               {syncedLines.map((line, i) => {
                 const active = i === activeLyricIndex;
+                const isPast = activeLyricIndex >= 0 && i < activeLyricIndex;
+                const isNext = activeLyricIndex >= 0 && i === activeLyricIndex + 1;
                 return (
                   <button
                     key={`${line.timeSec}-${i}`}
                     ref={active ? activeLyricRef : undefined}
                     type="button"
                     onClick={() => onSeek(Math.max(0, line.timeSec - lyricsOffsetSec))}
-                    className={`text-left text-xl md:text-2xl font-bold leading-snug transition-colors ${
-                      active ? 'text-white' : 'text-white/35 hover:text-white/70'
+                    className={`text-left text-xl md:text-2xl leading-snug transition-all duration-300 ease-out rounded-r-lg ${
+                      active
+                        ? 'text-white font-extrabold bg-[#1db954]/15 border-l-4 border-[#1db954] pl-3.5 pr-3 py-1.5 shadow-[0_0_28px_rgba(29,185,84,0.28)] drop-shadow-[0_0_10px_rgba(255,255,255,0.5)]'
+                        : isPast
+                          ? 'text-white/30 font-semibold pl-4 pr-3 py-0.5 hover:text-white/70'
+                          : isNext
+                            ? 'text-white/60 font-bold pl-4 pr-3 py-0.5 hover:text-white/85'
+                            : 'text-white/35 font-semibold pl-4 pr-3 py-0.5 hover:text-white/70'
                     }`}
                   >
                     {line.text}

@@ -63,6 +63,41 @@ export function TrackTable({
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [showPlaylistSub, setShowPlaylistSub] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const activeRowRef = useRef<HTMLDivElement | null>(null);
+  const prevTrackIdRef = useRef<string | null>(currentTrackId);
+
+  useEffect(() => {
+    if (!currentTrackId || currentTrackId === prevTrackIdRef.current) {
+      prevTrackIdRef.current = currentTrackId;
+      return;
+    }
+    prevTrackIdRef.current = currentTrackId;
+    const row = activeRowRef.current;
+    if (!row) return;
+
+    // Find nearest vertically scrollable ancestor so we don't jump the outer document
+    let scroller: HTMLElement | null = row.parentElement;
+    while (scroller) {
+      const style = window.getComputedStyle(scroller);
+      if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight) {
+        break;
+      }
+      scroller = scroller.parentElement;
+    }
+    if (scroller) {
+      const rowRect = row.getBoundingClientRect();
+      const sRect = scroller.getBoundingClientRect();
+      const topPad = 84;
+      const bottomPad = 110;
+      if (rowRect.top < sRect.top + topPad || rowRect.bottom > sRect.bottom - bottomPad) {
+        const targetTop =
+          scroller.scrollTop + (rowRect.top - sRect.top) - sRect.height / 2 + rowRect.height / 2;
+        scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      }
+    } else {
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [currentTrackId, tracks]);
 
   useEffect(() => {
     if (openMenuIdx === null) return;
@@ -119,6 +154,7 @@ export function TrackTable({
           return (
             <div
               key={`${track.id}-${idx}`}
+              ref={isCurrent ? activeRowRef : undefined}
               onClick={() => {
                 if (isCurrent) onTogglePlay();
                 else onPlayTrack(track, tracks);

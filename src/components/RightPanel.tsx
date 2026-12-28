@@ -74,6 +74,7 @@ export function RightPanel({
   const [spectrum, setSpectrum] = useState<number[]>(() => Array.from({ length: 20 }, () => 0.1));
   const [bioExpanded, setBioExpanded] = useState(false);
   const activeLyricRef = useRef<HTMLButtonElement | null>(null);
+  const panelScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setBioExpanded(false);
@@ -118,7 +119,14 @@ export function RightPanel({
 
   useEffect(() => {
     if (activeTab !== 'lyrics' || activeLyricIndex < 0) return;
-    activeLyricRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const el = activeLyricRef.current;
+    const scroller = panelScrollRef.current;
+    if (!el || !scroller) return;
+    const elRect = el.getBoundingClientRect();
+    const sRect = scroller.getBoundingClientRect();
+    const targetTop =
+      scroller.scrollTop + (elRect.top - sRect.top) - sRect.height / 2 + elRect.height / 2;
+    scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
   }, [activeTab, activeLyricIndex]);
 
   const isFollowing = currentTrack ? followedArtists.has(currentTrack.artist) : false;
@@ -161,7 +169,7 @@ export function RightPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4">
+      <div ref={panelScrollRef} className="flex-1 overflow-y-auto p-4">
         {/* NOW PLAYING VIEW (Spotify signature right panel) */}
         {activeTab === 'nowPlaying' && (
           <div className="space-y-5">
@@ -481,14 +489,22 @@ export function RightPanel({
                 </div>
 
                 {syncedLines.length > 0 ? (
-                  <div className="space-y-3 py-2">
-                    {onAdjustLyricsOffset && (
-                      <div className="flex items-center justify-between gap-2 pb-1">
-                        <span className="text-[11px] text-zinc-400">
-                          Ajuste: {lyricsOffsetSec > 0 ? '+' : ''}
-                          {lyricsOffsetSec.toFixed(1)}s
-                        </span>
+                  <div className="space-y-2.5 py-2">
+                    <div className="flex items-center justify-between gap-2 pb-1.5">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1db954]">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full bg-[#1db954] ${
+                            isPlaying ? 'animate-pulse' : 'opacity-50'
+                          }`}
+                        />
+                        Letra sincronizada
+                      </span>
+                      {onAdjustLyricsOffset && (
                         <div className="flex items-center gap-1">
+                          <span className="text-[11px] text-zinc-400 mr-0.5 font-mono-tabular">
+                            {lyricsOffsetSec > 0 ? '+' : ''}
+                            {lyricsOffsetSec.toFixed(1)}s
+                          </span>
                           <button
                             type="button"
                             onClick={() => onAdjustLyricsOffset(-0.5)}
@@ -504,18 +520,26 @@ export function RightPanel({
                             +0.5s
                           </button>
                         </div>
-                      </div>
-                    )}
+                      )}
+                    </div>
                     {syncedLines.map((line, i) => {
                       const active = i === activeLyricIndex;
+                      const isPast = activeLyricIndex >= 0 && i < activeLyricIndex;
+                      const isNext = activeLyricIndex >= 0 && i === activeLyricIndex + 1;
                       return (
                         <button
                           key={`${line.timeSec}-${i}`}
                           ref={active ? activeLyricRef : undefined}
                           type="button"
                           onClick={() => onSeek(Math.max(0, line.timeSec - lyricsOffsetSec))}
-                          className={`block text-left text-base leading-relaxed transition-colors duration-150 hover:text-white ${
-                            active ? 'text-white font-bold' : 'text-zinc-500 font-medium'
+                          className={`block w-full text-left text-base leading-relaxed transition-all duration-300 ease-out rounded-r-md ${
+                            active
+                              ? 'text-white font-bold bg-[#1db954]/15 border-l-2 border-[#1db954] pl-3 pr-2 py-1 shadow-[0_0_24px_rgba(29,185,84,0.22)] drop-shadow-[0_0_8px_rgba(255,255,255,0.45)]'
+                              : isPast
+                                ? 'text-zinc-400/65 font-medium pl-3 pr-2 py-0.5 hover:text-white'
+                                : isNext
+                                  ? 'text-zinc-200/85 font-medium pl-3 pr-2 py-0.5 hover:text-white'
+                                  : 'text-zinc-500/75 font-medium pl-3 pr-2 py-0.5 hover:text-white'
                           }`}
                         >
                           {line.text}
