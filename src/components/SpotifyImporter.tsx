@@ -109,7 +109,7 @@ function parseManualOrCsvTracks(rawText: string): Track[] {
     const durIdx = headers.findIndex((h) => h.includes('duration') || h.includes('duración'));
 
     const startRow = titleIdx !== -1 || artistIdx !== -1 ? 1 : 0;
-    for (let i = startRow; i < lines.length && tracks.length < 200; i += 1) {
+    for (let i = startRow; i < lines.length && tracks.length < 2000; i += 1) {
       const cols = parseCsvRow(lines[i], delimiter);
       const fallbackCol = cols.find((c) => c && !c.startsWith('spotify:')) || '';
       const title = ((titleIdx >= 0 ? cols[titleIdx] : cols[0]) || fallbackCol).trim();
@@ -136,7 +136,7 @@ function parseManualOrCsvTracks(rawText: string): Track[] {
   }
 
   // Plain text lines: "Título - Artista" or "Título · Artista" or "Título"
-  lines.slice(0, 200).forEach((line, i) => {
+  lines.slice(0, 2000).forEach((line, i) => {
     const clean = line.replace(/^\d+[\.\)\-]\s*/, '').trim();
     if (!clean) return;
     const parts = clean.split(/\s+[-–·]\s+/);
