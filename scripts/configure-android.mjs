@@ -243,7 +243,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class SonoraMediaService extends Service {
@@ -288,6 +290,7 @@ public class SonoraMediaService extends Service {
     private static volatile long activeGeneration = 0L;
     private static volatile long endedGeneration = 0L;
     private static volatile long errorGeneration = 0L;
+    private static volatile String lastErrorMessage = "";
     private static volatile long cachedDurationMs = 0L;
     private static volatile long cachedPositionMs = 0L;
     private static volatile String autoTrackId = "";
@@ -321,6 +324,7 @@ public class SonoraMediaService extends Service {
         activeGeneration = g;
         endedGeneration = 0L;
         errorGeneration = 0L;
+        lastErrorMessage = "";
         cachedDurationMs = 0L;
         cachedPositionMs = 0L;
         nativePrepared = false;
@@ -353,6 +357,10 @@ public class SonoraMediaService extends Service {
 
     public static long getErrorGeneration() {
         return errorGeneration;
+    }
+
+    public static String getLastErrorMessage() {
+        return lastErrorMessage != null ? lastErrorMessage : "";
     }
 
     public static String getAutoTrackId() {
@@ -430,8 +438,8 @@ public class SonoraMediaService extends Service {
             String ua = currentUserAgent;
             DefaultHttpDataSource.Factory factory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(4500)
-                .setReadTimeoutMs(8000)
+                .setConnectTimeoutMs(9000)
+                .setReadTimeoutMs(15000)
                 .setDefaultRequestProperties(Collections.singletonMap("Accept", "*/*"));
             if (ua != null && !ua.trim().isEmpty()) {
                 factory.setUserAgent(ua.trim());
@@ -620,8 +628,12 @@ public class SonoraMediaService extends Service {
                 nativePlayerActive = false;
                 errorGeneration = myGen;
                 String msg = error != null ? error.getErrorCodeName() : "exo_error";
-                Log.e("SonoraMedia", "onPlayerError gen=" + myGen + " code=" + msg, error);
-                notifyEvent("error", myGen, "exo_" + msg);
+                String detailMsg = (error != null && error.getCause() != null && error.getCause().getMessage() != null)
+                    ? error.getCause().getMessage()
+                    : "";
+                lastErrorMessage = detailMsg.isEmpty() ? msg : (msg + " (" + detailMsg + ")");
+                Log.e("SonoraMedia", "onPlayerError gen=" + myGen + " code=" + lastErrorMessage, error);
+                notifyEvent("error", myGen, "exo_" + lastErrorMessage);
             }
         });
     }
@@ -803,6 +815,7 @@ public class SonoraMediaService extends Service {
         if (url == null || url.trim().isEmpty()) {
             nativePlayerActive = false;
             errorGeneration = myGen;
+            lastErrorMessage = "URL vacia";
             notifyEvent("error", myGen, "URL vacia");
             return;
         }
@@ -849,7 +862,8 @@ public class SonoraMediaService extends Service {
             nativePrepared = false;
             nativePlayerActive = false;
             errorGeneration = myGen;
-            notifyEvent("error", myGen, ex.getMessage());
+            lastErrorMessage = ex.getMessage() != null ? ex.getMessage() : "exo_prepare_error";
+            notifyEvent("error", myGen, lastErrorMessage);
         }
     }
 
@@ -857,11 +871,19 @@ public class SonoraMediaService extends Service {
         final String effectiveUa = (ua != null && !ua.trim().isEmpty())
             ? ua.trim()
             : "Sonora/1.1 (Linux; Android)";
+        final String lowerUrl = rawUrl != null ? rawUrl.toLowerCase(Locale.US) : "";
+        final Map<String, String> reqHeaders = new HashMap<>();
+        reqHeaders.put("Accept", "*/*");
+        if (lowerUrl.contains("odysee.com") || lowerUrl.contains("odycdn.com")) {
+            reqHeaders.put("Referer", "https://odysee.com/");
+        } else if (lowerUrl.contains("dailymotion.com") || lowerUrl.contains("dmcdn.net")) {
+            reqHeaders.put("Referer", "https://www.dailymotion.com/");
+        }
         DataSource.Factory httpFactory = () -> new DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(4500)
-            .setReadTimeoutMs(8000)
-            .setDefaultRequestProperties(Collections.singletonMap("Accept", "*/*"))
+            .setConnectTimeoutMs(9000)
+            .setReadTimeoutMs(15000)
+            .setDefaultRequestProperties(reqHeaders)
             .setUserAgent(effectiveUa)
             .createDataSource();
         DataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(getApplicationContext(), httpFactory);
@@ -1459,6 +1481,7 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
         obj.put("generation", SonoraMediaService.getActiveGeneration());
         obj.put("endedGen", SonoraMediaService.getEndedGeneration());
         obj.put("errorGen", SonoraMediaService.getErrorGeneration());
+        obj.put("errorMsg", SonoraMediaService.getLastErrorMessage());
         obj.put("positionSec", SonoraMediaService.getPositionMs() / 1000.0);
         obj.put("durationSec", SonoraMediaService.getDurationMs() / 1000.0);
         obj.put("autoTrackId", SonoraMediaService.getAutoTrackId());
