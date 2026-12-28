@@ -182,6 +182,12 @@ class SonoraAudioEngine {
       streamMode: 'full' | 'fallback' | 'none';
       videoIds: string[];
       directUrl?: string;
+      isDirect?: boolean;
+      source?: string;
+      errorCode?: string;
+      errorMessage?: string;
+      errorDetail?: string;
+      sourcesChecked?: string[];
     }
   >();
   private inflightStreamResolve = new Map<
@@ -192,8 +198,15 @@ class SonoraAudioEngine {
       streamMode: 'full' | 'fallback' | 'none';
       videoIds: string[];
       directUrl?: string;
+      isDirect?: boolean;
+      source?: string;
+      errorCode?: string;
+      errorMessage?: string;
+      errorDetail?: string;
+      sourcesChecked?: string[];
     }>
   >();
+  private htmlCutoffRetriedGen = -1;
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -250,7 +263,10 @@ class SonoraAudioEngine {
 
   private onTimeUpdateCb?: (posSec: number, durSec: number) => void;
   private onEndedCb?: () => void;
-  private onErrorCb?: (message: string) => void;
+  private onErrorCb?: (
+    message: string,
+    info?: { track?: Track; code?: string; detail?: string; sourcesChecked?: string[] },
+  ) => void;
   private onRemoteActionCb?: (action: 'play' | 'pause' | 'next' | 'prev') => void;
   private onNativeTrackAdvancedCb?: (trackId: string) => void;
 
@@ -637,6 +653,11 @@ class SonoraAudioEngine {
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
           'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          {
+            track,
+            code: 'NOT_FOUND',
+            detail: 'Todos los servidores abiertos y directos fallaron o no tienen la versión de estudio.',
+          },
         );
       })();
       return;
@@ -891,6 +912,8 @@ class SonoraAudioEngine {
         const tr = this.htmlStreamTrack;
         const gen = this.playGeneration;
         const fallbackIds = [...this.htmlStreamFallbackIds];
+        const prevSrc = audio.currentSrc || audio.src || '';
+        const resumePos = Math.max(0, Math.floor(this.positionSec || this.htmlStreamStartSec));
         this.htmlStreamEstablished = false;
         this.htmlAudioIsSynthLoop = false;
         this.usingPreviewStream = false;
@@ -904,11 +927,32 @@ class SonoraAudioEngine {
             tr.source === 'radio'
               ? 'No se pudo conectar con esta emisora en directo.'
               : 'No se pudo reproducir este episodio de podcast.',
+            { track: tr, code: 'STREAM_ERROR', detail: `Falló la conexión de audio (${tr.source}).` },
           );
           return;
         }
 
-        const resumePos = Math.max(0, Math.floor(this.positionSec || this.htmlStreamStartSec));
+        // Recover transparently once from a transient mid-song cutoff before switching/failing
+        if (this.htmlCutoffRetriedGen !== gen && prevSrc && prevSrc.includes('/api/catalog/track-stream')) {
+          this.htmlCutoffRetriedGen = gen;
+          const sep = prevSrc.includes('?') ? '&' : '?';
+          const retryUrl = `${prevSrc.replace(/&startSec=\d+/g, '').replace(/&retry=\d+/g, '')}${sep}startSec=${resumePos}&retry=${Date.now()}`;
+          void this.playHtmlAudioStream(retryUrl, tr, resumePos, gen, fallbackIds).then((ok) => {
+            if (ok || this.playGeneration !== gen || !this.isPlaying) return;
+            if (!this.isMobileAudioFirst() && !document.hidden && fallbackIds.length > 0) {
+              this.holdHtmlAudioSession();
+              void this.ensureYouTubePlayer().then((player) => {
+                if (this.playGeneration !== gen || !this.isPlaying) return;
+                if (player && this.startYouTubePlayback(fallbackIds, player, resumePos, gen)) return;
+                void this.playPreviewOrSynth(tr, resumePos, gen);
+              });
+              return;
+            }
+            void this.playPreviewOrSynth(tr, resumePos, gen);
+          });
+          return;
+        }
+
         if (!this.isMobileAudioFirst() && !document.hidden && fallbackIds.length > 0) {
           this.holdHtmlAudioSession();
           void this.ensureYouTubePlayer().then((player) => {
@@ -1377,6 +1421,11 @@ class SonoraAudioEngine {
     videoIds: string[];
     directUrl?: string;
     isDirect?: boolean;
+    source?: string;
+    errorCode?: string;
+    errorMessage?: string;
+    errorDetail?: string;
+    sourcesChecked?: string[];
   }> {
     const cacheKey = this.getFullTrackCacheKey(track);
     const cached = this.prefetchedStreamMap.get(cacheKey);
@@ -1755,7 +1804,10 @@ class SonoraAudioEngine {
   public setCallbacks(
     onTimeUpdate: (posSec: number, durSec: number) => void,
     onEnded: () => void,
-    onError?: (message: string) => void,
+    onError?: (
+      message: string,
+      info?: { track?: Track; code?: string; detail?: string; sourcesChecked?: string[] },
+    ) => void,
     onRemoteAction?: (action: 'play' | 'pause' | 'next' | 'prev') => void,
     onNativeTrackAdvanced?: (trackId: string) => void,
   ) {
@@ -2145,6 +2197,7 @@ class SonoraAudioEngine {
           this.isPlaying = false;
           this.onErrorCb?.(
             'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+            { track, code: 'NOT_FOUND', detail: 'No se pudo iniciar la reproducción en segundo plano.' },
           );
           return;
         }
@@ -2205,7 +2258,7 @@ class SonoraAudioEngine {
         const ytCandidatesPromise = videoIdsPromise.then(async (ids) => {
           resolvedVideoIds = ids;
           if (ids.length === 0) return [] as NativeAudioCandidate[];
-          return fetchFullTrackDirectAudioCandidates(ids, track.title, track.artist, expectedDur);
+          return fetchFullTrackDirectAudioCandidates(ids, track.title, track.artist, expectedDur, false, track.album);
         });
 
         const mergeUnique = (lists: NativeAudioCandidate[][]): NativeAudioCandidate[] => {
@@ -2364,6 +2417,23 @@ class SonoraAudioEngine {
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
           'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          {
+            track,
+            code: 'NOT_FOUND',
+            detail: 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
+            sourcesChecked: [
+              'YouTube Music',
+              'SoundCloud',
+              'Audius',
+              'Odysee',
+              'Internet Archive',
+              'Bandcamp',
+              'PeerTube',
+              'Funkwhale',
+              'Wikimedia',
+              'Dailymotion',
+            ],
+          },
         );
         return;
       } else {
@@ -2378,7 +2448,7 @@ class SonoraAudioEngine {
         const fastWinner = await Promise.race([
           serverDirectPromise.then((st) => (st?.hasFull && st.isDirect ? { kind: 'server' as const, st } : null)),
           videoIdsPromise.then((ids) => (ids.length > 0 ? { kind: 'yt' as const, ids } : null)),
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
         ]);
         if (this.playGeneration !== gen || !this.isPlaying) return;
         if (fastWinner?.kind === 'server' && fastWinner.st) {
@@ -2417,6 +2487,8 @@ class SonoraAudioEngine {
             track.title,
             track.artist,
             expectedDur,
+            false,
+            track.album,
           );
           if (this.playGeneration !== gen || !this.isPlaying) return;
           for (const cand of candidates) {
@@ -2557,7 +2629,7 @@ class SonoraAudioEngine {
         };
         const onOk = () => done(true);
         const onErr = () => done(false);
-        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 7000);
+        const timer = window.setTimeout(() => done(!audio.error && audio.readyState >= 2), 9500);
 
         audio.addEventListener('playing', onOk, { once: true });
         audio.addEventListener('canplay', onOk, { once: true });
@@ -2657,11 +2729,12 @@ class SonoraAudioEngine {
     if (this.playGeneration !== gen || !this.isPlaying) return;
 
     if (track.source !== 'radio' && track.source !== 'podcast') {
+      let resolvedStatus: Awaited<ReturnType<typeof this.resolveServerStreamCached>> | null = null;
       if (hasBackendServer()) {
         const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-        const status = await this.resolveServerStreamCached(track, this.ytResumeCandidates);
+        resolvedStatus = await this.resolveServerStreamCached(track, this.ytResumeCandidates);
         if (this.playGeneration !== gen || !this.isPlaying) return;
-        if (!isNativeApp() && !document.hidden && !status.hasFull && this.ytFailedGen !== gen && this.ytUpgradeAttemptedGen !== gen) {
+        if (!isNativeApp() && !document.hidden && !resolvedStatus.hasFull && this.ytFailedGen !== gen && this.ytUpgradeAttemptedGen !== gen) {
           this.ytUpgradeAttemptedGen = gen;
           const [ids, player] = await Promise.all([
             this.resolveFullTrackIds(track),
@@ -2672,7 +2745,7 @@ class SonoraAudioEngine {
             return;
           }
         }
-        if (status.hasFull) {
+        if (resolvedStatus.hasFull) {
           const proxyFullUrl = buildTrackStreamUrl({
             videoIds: this.ytResumeCandidates,
             title: track.title,
@@ -2705,7 +2778,16 @@ class SonoraAudioEngine {
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
-          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          resolvedStatus?.errorMessage ||
+            'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          {
+            track,
+            code: resolvedStatus?.errorCode || 'NOT_FOUND',
+            detail:
+              resolvedStatus?.errorDetail ||
+              'Se omitieron vistas previas de 30s, directos, covers, instrumentales y MIDIs.',
+            sourcesChecked: resolvedStatus?.sourcesChecked,
+          },
         );
         return;
       }
@@ -2733,6 +2815,7 @@ class SonoraAudioEngine {
           track.source === 'radio'
             ? 'No se pudo conectar con esta emisora en directo.'
             : 'No se pudo reproducir este episodio de podcast.',
+          { track, code: 'STREAM_ERROR', detail: 'El flujo de audio no respondió o fue bloqueado.' },
         );
         return;
       }
@@ -2742,13 +2825,21 @@ class SonoraAudioEngine {
     if (track.source === 'radio' || track.source === 'podcast') {
       this.isPlaying = false;
       this.syncAndroidNativeMedia(false, track);
-      this.onErrorCb?.('Audio no disponible para esta emisión.');
+      this.onErrorCb?.('Audio no disponible para esta emisión.', {
+        track,
+        code: 'NO_STREAM_URL',
+        detail: 'La emisión no tiene una URL de audio válida.',
+      });
       return;
     }
     this.usingPreviewStream = false;
     this.isPlaying = false;
     this.syncAndroidNativeMedia(false, track);
-    this.onErrorCb?.('No se pudo cargar el audio original de esta canción.');
+    this.onErrorCb?.('No se pudo cargar el audio original de esta canción.', {
+      track,
+      code: 'LOAD_FAILED',
+      detail: 'El formato o el servidor de origen no pudo reproducirse en este dispositivo.',
+    });
   }
 
   public pause(): void {
