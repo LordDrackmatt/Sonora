@@ -1661,12 +1661,13 @@ async function fetchSpotifyEmbedTrack(spotifyTrackId: string): Promise<Track | n
 
 function cleanLyricsTrackTitle(title: string): string {
   return stripEditionTags(title)
+    .replace(/^\s*(?:\.{2,}|…+)\s*/, '')
     .replace(
       /\((?:[^)]*(?:live|directo|en\s+directo|en\s+vivo|ao\s+vivo|feat\.?|ft\.?|version|versi[oó]n|acoustic|ac[uú]stico|radio\s+edit)[^)]*)\)/gi,
       '',
     )
     .replace(/\[(?:[^\]]*(?:live|directo|en\s+vivo|feat\.?|ft\.?)[^\]]*)\]/gi, '')
-    .replace(/\s*[-–]\s*(?:live|en\s+directo|directo|en\s+vivo|remaster(?:ed)?|single|acoustic).*$/i, '')
+    .replace(/\s*[-–—]\s*(?:(?:19|20)\d{2}\s+)?(?:live|en\s+directo|directo|en\s+vivo|remaster(?:ed)?|single|acoustic|radio\s+edit|album\s+version|original\s+mix).*$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -4258,6 +4259,7 @@ export async function resolveAltDirectAudioCandidatesNative(
       if (settled) return;
       settled = true;
       if (tier2Timer !== null) window.clearTimeout(tier2Timer);
+      window.clearTimeout(maxWaitTimer);
       resolve(list);
     };
     const track = (p: Promise<NativeAudioCandidate[]>) => {
@@ -4295,6 +4297,7 @@ export async function resolveAltDirectAudioCandidatesNative(
       for (const dp of deepProbs) track(dp);
     };
     let tier2Timer: number | null = window.setTimeout(startTier2, 650);
+    const maxWaitTimer = window.setTimeout(() => finish([]), 10000);
     track(scPromise);
     track(audPromise);
   });
