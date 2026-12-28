@@ -1508,6 +1508,7 @@ export default function App() {
           const url = getDownloadTrackUrl({
             title: track.title,
             artist: track.artist,
+            album: track.album,
             durationSec,
           });
           const resp = await fetch(url);
@@ -1547,7 +1548,7 @@ export default function App() {
           return;
         }
 
-        const best = await resolveBestDownloadableAudio(track.title, track.artist, durationSec);
+        const best = await resolveBestDownloadableAudio(track.title, track.artist, durationSec, track.album);
         if (!best?.url) {
           showToast(
             'No se encontró una versión completa descargable (vistas previas de 30s desactivadas).',
@@ -3748,6 +3749,27 @@ export default function App() {
                 }}
                 className="flex items-center gap-2 max-w-xl"
               >
+                <button
+                  type="button"
+                  onClick={() => {
+                    pageSearchInputRef.current?.blur();
+                    searchInputRef.current?.blur();
+                    if (selectedGenre) {
+                      setSelectedGenre(null);
+                    } else if (searchQuery.trim()) {
+                      setSearchQuery('');
+                    } else if (canGoBack) {
+                      setNavIndex((i) => i - 1);
+                    } else {
+                      navigateTo({ type: 'home' });
+                    }
+                  }}
+                  aria-label="Atrás"
+                  title="Atrás"
+                  className="w-10 h-10 rounded-full bg-[#242424] hover:bg-[#323232] border border-white/10 text-zinc-200 hover:text-white flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
