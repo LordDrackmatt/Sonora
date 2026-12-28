@@ -408,7 +408,8 @@ class SonoraAudioEngine {
     } else if (evType === 'ended') {
       this.handleNativeEnded();
     } else if (evType === 'error') {
-      this.handleNativeFailure();
+      const cleanedErr = detail.extra ? String(detail.extra).replace(/^exo_/i, '').trim() : '';
+      this.handleNativeFailure(cleanedErr || undefined);
     }
   }
 
