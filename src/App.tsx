@@ -440,6 +440,7 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [trackErrors, setTrackErrors] = useState<Record<string, TrackPlaybackError>>({});
   const [selectedTrackError, setSelectedTrackError] = useState<TrackPlaybackError | null>(null);
+  const [copiedErrorMode, setCopiedErrorMode] = useState<'single' | 'all' | null>(null);
   const consecutiveErrorsRef = useRef(0);
   const isAutoSkippingRef = useRef(false);
   const autoSkipTimerRef = useRef<number | null>(null);
@@ -460,6 +461,51 @@ export default function App() {
     window.setTimeout(() => {
       setToastMsg((curr) => (curr === msg ? null : curr));
     }, 3000);
+  }, []);
+
+  const copyTextToClipboard = useCallback(async (text: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below for WebView/iframe
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const formatTrackErrorReport = useCallback((err: TrackPlaybackError): string => {
+    const durSec = err.durationMs && err.durationMs > 0 ? Math.round(err.durationMs / 1000) : 0;
+    const lines = [
+      `Canción: ${err.artist} - ${err.title}`,
+      err.album ? `Álbum: ${err.album}` : '',
+      durSec > 0 ? `Duración esperada: ${formatDurationMs(err.durationMs || 0)} (${durSec}s)` : '',
+      `ID: ${err.trackId}${err.trackSource ? ` (${err.trackSource})` : ''}`,
+      err.platform ? `Entorno: ${err.platform}` : '',
+      `Código: ${err.code}`,
+      `Error: ${err.message}`,
+      err.detail ? `Detalle: ${err.detail}` : '',
+      err.sourcesChecked && err.sourcesChecked.length > 0
+        ? `Fuentes: ${err.sourcesChecked.join(', ')}`
+        : '',
+      `Hora: ${new Date(err.timestamp).toISOString()}`,
+    ].filter(Boolean);
+    return lines.join('\n');
   }, []);
 
   useEffect(() => {
@@ -1061,11 +1107,19 @@ export default function App() {
             : undefined);
 
         if (failedTrack) {
+          const platformLabel = isNativeApp()
+            ? hasBackendServer()
+              ? 'App nativa (con servidor)'
+              : 'App nativa (sin servidor)'
+            : 'Web';
           const errEntry: TrackPlaybackError = {
             trackId: failedTrack.id,
             title: failedTrack.title,
             artist: failedTrack.artist,
             album: failedTrack.album,
+            durationMs: failedTrack.durationMs,
+            trackSource: failedTrack.source,
+            platform: platformLabel,
             code: info?.code || 'PLAYBACK_ERROR',
             message: msg,
             detail: info?.detail,
@@ -5809,88 +5863,167 @@ export default function App() {
       )}
 
       {/* Track Playback Error Detail Modal */}
-      {selectedTrackError && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-          onClick={() => setSelectedTrackError(null)}
-        >
+      {selectedTrackError && (() => {
+        const allErrors = Object.values(trackErrors).sort((a, b) => b.timestamp - a.timestamp);
+        const singleReport = formatTrackErrorReport(selectedTrackError);
+        const allReport = allErrors
+          .map((e, i) => `[${i + 1}/${allErrors.length}]\n${formatTrackErrorReport(e)}`)
+          .join('\n\n---\n\n');
+        return (
           <div
-            className="w-full max-w-md bg-[#1f1f1f] border border-amber-500/30 rounded-xl shadow-2xl p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+            onClick={() => {
+              setSelectedTrackError(null);
+              setCopiedErrorMode(null);
+            }}
           >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-9 h-9 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
-                  <AlertCircle className="w-5 h-5" />
-                </span>
-                <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-white truncate">
-                    {selectedTrackError.title}
-                  </h3>
-                  <p className="text-xs text-zinc-400 truncate">
-                    {selectedTrackError.artist}
-                    {selectedTrackError.album ? ` · ${selectedTrackError.album}` : ''}
-                  </p>
+            <div
+              className="w-full max-w-md bg-[#1f1f1f] border border-amber-500/30 rounded-xl shadow-2xl p-5 space-y-4 max-h-[90vh] overflow-y-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
+                    <AlertCircle className="w-5 h-5" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white truncate">
+                      {selectedTrackError.title}
+                    </h3>
+                    <p className="text-xs text-zinc-400 truncate">
+                      {selectedTrackError.artist}
+                      {selectedTrackError.album ? ` · ${selectedTrackError.album}` : ''}
+                    </p>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTrackError(null);
+                    setCopiedErrorMode(null);
+                  }}
+                  aria-label="Cerrar"
+                  className="p-1 text-zinc-400 hover:text-white rounded"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedTrackError(null)}
-                aria-label="Cerrar"
-                className="p-1 text-zinc-400 hover:text-white rounded"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
 
-            <div className="bg-black/40 border border-white/10 rounded-lg p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-amber-300">Motivo del error</span>
-                <span className="text-[10px] font-mono text-zinc-400 bg-white/10 px-2 py-0.5 rounded">
-                  {selectedTrackError.code}
+              <div className="bg-black/40 border border-white/10 rounded-lg p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-amber-300">Motivo del error</span>
+                  <span className="text-[10px] font-mono text-zinc-400 bg-white/10 px-2 py-0.5 rounded">
+                    {selectedTrackError.code}
+                  </span>
+                </div>
+                <p className="text-sm text-zinc-100 leading-snug">{selectedTrackError.message}</p>
+                {selectedTrackError.detail && (
+                  <p className="text-xs text-zinc-400 leading-relaxed">{selectedTrackError.detail}</p>
+                )}
+                {selectedTrackError.sourcesChecked && selectedTrackError.sourcesChecked.length > 0 && (
+                  <p className="text-[11px] text-zinc-500 pt-1">
+                    Fuentes consultadas: {selectedTrackError.sourcesChecked.join(', ')}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">
+                  Datos para copiar y enviarme:
                 </span>
+                <pre className="text-[11px] font-mono text-zinc-300 bg-black/50 border border-white/10 rounded-lg p-2.5 whitespace-pre-wrap break-words select-all max-h-40 overflow-y-auto">
+                  {singleReport}
+                </pre>
               </div>
-              <p className="text-sm text-zinc-100 leading-snug">{selectedTrackError.message}</p>
-              {selectedTrackError.detail && (
-                <p className="text-xs text-zinc-400 leading-relaxed">{selectedTrackError.detail}</p>
-              )}
-              {selectedTrackError.sourcesChecked && selectedTrackError.sourcesChecked.length > 0 && (
-                <p className="text-[11px] text-zinc-500 pt-1">
-                  Fuentes consultadas: {selectedTrackError.sourcesChecked.join(', ')}
-                </p>
-              )}
-            </div>
 
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSelectedTrackError(null)}
-                className="px-3.5 py-2 text-xs font-semibold text-zinc-300 hover:text-white bg-white/10 hover:bg-white/15 rounded-full transition-colors"
-              >
-                Cerrar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const tr = tracksById[selectedTrackError.trackId];
-                  const id = selectedTrackError.trackId;
-                  setSelectedTrackError(null);
-                  setTrackErrors((prev) => {
-                    const next = { ...prev };
-                    delete next[id];
-                    return next;
-                  });
-                  if (tr) playTrackNow(tr);
-                }}
-                className="px-4 py-2 text-xs font-bold text-black bg-[#1ed760] hover:bg-[#1fdf64] rounded-full inline-flex items-center gap-1.5 transition-colors"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reintentar</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void copyTextToClipboard(singleReport).then((ok) => {
+                      if (ok) {
+                        setCopiedErrorMode('single');
+                        showToast('Error copiado al portapapeles');
+                        window.setTimeout(() => setCopiedErrorMode((m) => (m === 'single' ? null : m)), 2000);
+                      } else {
+                        showToast('No se pudo copiar automáticamente; selecciona el texto de arriba');
+                      }
+                    });
+                  }}
+                  className="px-3 py-2 text-xs font-semibold text-white bg-white/10 hover:bg-white/20 rounded-full inline-flex items-center gap-1.5 transition-colors"
+                >
+                  {copiedErrorMode === 'single' ? (
+                    <Check className="w-3.5 h-3.5 text-[#1ed760]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedErrorMode === 'single' ? 'Copiado' : 'Copiar error'}</span>
+                </button>
+                {allErrors.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyTextToClipboard(allReport).then((ok) => {
+                        if (ok) {
+                          setCopiedErrorMode('all');
+                          showToast(`${allErrors.length} errores copiados`);
+                          window.setTimeout(() => setCopiedErrorMode((m) => (m === 'all' ? null : m)), 2000);
+                        } else {
+                          showToast('No se pudo copiar automáticamente');
+                        }
+                      });
+                    }}
+                    className="px-3 py-2 text-xs font-semibold text-amber-200 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 rounded-full inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    {copiedErrorMode === 'all' ? (
+                      <Check className="w-3.5 h-3.5 text-[#1ed760]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {copiedErrorMode === 'all'
+                        ? 'Todos copiados'
+                        : `Copiar todos (${allErrors.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1 border-t border-white/10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTrackError(null);
+                    setCopiedErrorMode(null);
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold text-zinc-300 hover:text-white bg-white/10 hover:bg-white/15 rounded-full transition-colors"
+                >
+                  Cerrar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tr = tracksById[selectedTrackError.trackId];
+                    const id = selectedTrackError.trackId;
+                    setSelectedTrackError(null);
+                    setCopiedErrorMode(null);
+                    setTrackErrors((prev) => {
+                      const next = { ...prev };
+                      delete next[id];
+                      return next;
+                    });
+                    if (tr) playTrackNow(tr);
+                  }}
+                  className="px-4 py-2 text-xs font-bold text-black bg-[#1ed760] hover:bg-[#1fdf64] rounded-full inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reintentar</span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Subtle Toast */}
       {toastMsg && (
