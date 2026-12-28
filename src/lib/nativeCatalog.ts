@@ -4161,14 +4161,87 @@ async function resolveDailymotionCandidatesNative(
     for (const h of hits.slice(0, 2)) {
       const meta = await httpRequestText(
         `https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(h.id!)}`,
-        { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2800 },
+        { headers: { 'User-Agent': UA_HEADER, Accept: 'application/json' }, timeoutMs: 3800 },
       );
       if (!meta.ok || !meta.text) continue;
-      const mj = JSON.parse(meta.text) as { qualities?: { auto?: Array<{ url?: string }> } };
-      const m3u8Url = mj.qualities?.auto?.[0]?.url;
-      if (m3u8Url && m3u8Url.startsWith('https://')) {
+      const mj = JSON.parse(meta.text) as {
+        qualities?: Record<string, Array<{ type?: string; url?: string }>>;
+      };
+      const qualities = mj.qualities ?? {};
+      // 1) Prefer progressive MP4 if Dailymotion exposes one
+      const mp4Keys = ['480', '380', '720', '240'];
+      let mp4Url = '';
+      for (const qKey of mp4Keys) {
+        const match = (qualities[qKey] ?? []).find(
+          (q) => q?.url?.startsWith('https://') && /mp4/i.test(q.type || ''),
+        );
+        if (match?.url) {
+          mp4Url = match.url;
+          break;
+        }
+      }
+      if (mp4Url) {
         out.push({
-          url: m3u8Url,
+          url: mp4Url,
+          userAgent: UA_HEADER,
+          videoId: `dm_mp4_${h.id}`,
+          source: 'dailymotion',
+          format: 'mp4',
+          bitrateKbps: 128,
+          qualityScore: 14,
+          durationSec: Math.round(Number(h.duration || 0)),
+          ext: 'mp4',
+          mimeType: 'video/mp4',
+        });
+        break;
+      }
+
+      // 2) Otherwise fetch master .m3u8 and extract the clean variant URL (strip #cell=... fragment)
+      const masterUrl = qualities.auto?.[0]?.url;
+      if (masterUrl && masterUrl.startsWith('https://')) {
+        let resolvedUrl = masterUrl;
+        try {
+          const mRes = await httpRequestText(masterUrl, {
+            headers: {
+              'User-Agent': UA_HEADER,
+              Referer: 'https://www.dailymotion.com/',
+              Accept: '*/*',
+            },
+            timeoutMs: 3000,
+          });
+          if (mRes.ok && mRes.text && mRes.text.includes('#EXTM3U')) {
+            const lines = mRes.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+            let bestBw = -1;
+            let bestVar = '';
+            for (let i = 0; i < lines.length; i += 1) {
+              const line = lines[i];
+              if (line.startsWith('#EXT-X-STREAM-INF:')) {
+                const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+                const bw = bwMatch ? Number(bwMatch[1]) : 0;
+                const nextLine = lines[i + 1];
+                if (nextLine && !nextLine.startsWith('#')) {
+                  const abs = new URL(nextLine, mRes.url || masterUrl).toString().split('#')[0];
+                  if (abs.startsWith('https://') && bw >= bestBw) {
+                    bestBw = bw;
+                    bestVar = abs;
+                  }
+                }
+              }
+            }
+            if (!bestVar) {
+              const firstUrl = lines.find((l) => !l.startsWith('#'));
+              if (firstUrl) {
+                const abs = new URL(firstUrl, mRes.url || masterUrl).toString().split('#')[0];
+                if (abs.startsWith('https://')) bestVar = abs;
+              }
+            }
+            if (bestVar) resolvedUrl = bestVar;
+          }
+        } catch {
+          // Keep masterUrl as fallback
+        }
+        out.push({
+          url: resolvedUrl,
           userAgent: UA_HEADER,
           videoId: `pt_hls_dm_${h.id}`, // ExoPlayer handles HLS natively
           source: 'dailymotion',
