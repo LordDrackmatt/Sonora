@@ -2245,8 +2245,12 @@ class SonoraAudioEngine {
         if (winner === 'yt' && earlyYt.length > 0) {
           candidates = mergeUnique([earlyYt, earlyAlt]);
         } else if (winner === 'alt' && earlyAlt.length > 0) {
-          const altProg = earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_'));
-          const altHls = earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_'));
+          const altProg = earlyAlt.filter(
+            (c) => !c.videoId.startsWith('sc_hls_') && !c.videoId.startsWith('pt_hls_'),
+          );
+          const altHls = earlyAlt.filter(
+            (c) => c.videoId.startsWith('sc_hls_') || c.videoId.startsWith('pt_hls_'),
+          );
           candidates = mergeUnique([altProg, earlyYt, altHls]);
         } else {
           candidates = mergeUnique([earlyYt, earlyAlt]);
