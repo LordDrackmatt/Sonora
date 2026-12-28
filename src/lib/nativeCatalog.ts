@@ -2155,6 +2155,8 @@ export interface NativeAudioCandidate {
     | 'internet-archive'
     | 'audius'
     | 'soundcloud'
+    | 'odysee'
+    | 'dailymotion'
     | 'peertube'
     | 'bandcamp'
     | 'funkwhale'
@@ -3967,20 +3969,241 @@ function sortCandidatesByQuality(list: NativeAudioCandidate[]): NativeAudioCandi
   });
 }
 
+const nativeOdyseeCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+const nativeDailymotionCache = new Map<string, { ts: number; candidates: NativeAudioCandidate[] }>();
+
+async function resolveOdyseeCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+  album?: string,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const cleanAlbum = cleanExpectedAlbumNative(album);
+  const wantAlbumNorm = normalizeMatchKey(cleanAlbum);
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(`${title} ${album || ''}`);
+  const wantTitleNorm = normalizeMatchKey(cleanTitle);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const cacheKey = `${wantTitleNorm}::${normalizeArtistKey(primaryArtist)}::${wantAlbumNorm}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativeOdyseeCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 20 * 60 * 1000) return c.candidates;
+  }
+  try {
+    const q = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const searchRes = await httpRequestText(
+      `https://lighthouse.odysee.tv/search?s=${encodeURIComponent(q)}&size=8&free_only=true`,
+      { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2600 },
+    );
+    if (!searchRes.ok || !searchRes.text) return [];
+    const hits = JSON.parse(searchRes.text) as Array<{ name?: string; claimId?: string }>;
+    const uris = hits
+      .filter((h) => h.name && h.claimId && /^[a-f0-9]{40}$/i.test(h.claimId))
+      .slice(0, 8)
+      .map((h) => `lbry://${h.name}#${h.claimId}`);
+    if (uris.length === 0) {
+      nativeOdyseeCache.set(cacheKey, { ts: Date.now(), candidates: [] });
+      return [];
+    }
+    const resolveRes = await httpRequestText('https://api.na-backend.odysee.com/api/v1/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': UA_HEADER },
+      body: JSON.stringify({ method: 'resolve', params: { urls: uris } }),
+      timeoutMs: 3000,
+    });
+    if (!resolveRes.ok || !resolveRes.text) return [];
+    const parsed = JSON.parse(resolveRes.text) as {
+      result?: Record<
+        string,
+        {
+          name?: string;
+          claim_id?: string;
+          signing_channel?: { name?: string };
+          value?: {
+            title?: string;
+            description?: string;
+            audio?: { duration?: number };
+            video?: { duration?: number };
+            source?: { media_type?: string };
+          };
+        }
+      >;
+    };
+    const scored: Array<{ name: string; claimId: string; durSec: number; score: number; isAudio: boolean }> = [];
+    for (const item of Object.values(parsed.result ?? {})) {
+      const name = item?.name;
+      const claimId = item?.claim_id;
+      const v = item?.value;
+      if (!name || !claimId || !v?.title || !v.source) continue;
+      const mediaType = (v.source.media_type || '').toLowerCase();
+      if (!/^(audio\/|video\/mp4|video\/webm)/.test(mediaType)) continue;
+      if (/midi|x-midi/.test(mediaType)) continue;
+      const durSec = Math.round(Number(v.audio?.duration || v.video?.duration || 0));
+      if (durSec < 55 || durSec > 600) continue;
+      const itemTitle = v.title;
+      const desc = (v.description || '').slice(0, 400);
+      const chName = item.signing_channel?.name || '';
+      if (hasUnwantedNativeFullVariant(`${title} ${cleanAlbum}`, `${itemTitle} ${name.replace(/-/g, ' ')}`)) continue;
+      if (!wantLive && /\b(totp|top\s+of\s+the\s+pops|full\s+album|album\s+completo|hd\s+concert|dvd|tv\s+show)\b/i.test(`${itemTitle} ${name}`)) continue;
+      if (chName && hasUnwantedNativeScVariant(title, chName)) continue;
+
+      const strippedTitle = itemTitle
+        .replace(/^\s*[^–—-]+?\s*[–—-]\s+/, (m) => {
+          const left = normalizeMatchKey(m.replace(/[–—-]+/g, ''));
+          return wantArtistNorm && left && (left.includes(wantArtistNorm) || wantArtistNorm.includes(left))
+            ? ''
+            : m;
+        })
+        .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, '')
+        .replace(/\b(?:official\s+(?:music\s+)?video|hd\s+rip|hq|hd|remastered|audio)\b/gi, '')
+        .trim();
+      const tm = isStrictNativeTrackTitleMatch(cleanTitle, strippedTitle || itemTitle, primaryArtist);
+      if (!tm.matched) continue;
+      if (wantArtistNorm) {
+        const hay = normalizeMatchKey(`${itemTitle} ${name.replace(/-/g, ' ')} ${chName}`);
+        if (!hay.includes(wantArtistNorm) && !artistNamesMatch(itemTitle, primaryArtist)) continue;
+      }
+      const durDiff =
+        expectedDurationSec && expectedDurationSec > 45
+          ? Math.abs(durSec - expectedDurationSec)
+          : 0;
+      if (expectedDurationSec && expectedDurationSec > 45 && durDiff > 16) continue;
+      let score = tm.exact ? 36 : 22;
+      const isAudio = mediaType.startsWith('audio/');
+      if (isAudio) score += 20;
+      if (wantAlbumNorm && normalizeMatchKey(`${itemTitle} ${desc}`).includes(wantAlbumNorm)) {
+        score += 24;
+      }
+      if (expectedDurationSec && expectedDurationSec > 45) {
+        if (durDiff <= 4) score += 28;
+        else if (durDiff <= 9) score += 16;
+        else score += 4;
+      }
+      scored.push({ name, claimId, durSec, score, isAudio });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    const out: NativeAudioCandidate[] = scored.slice(0, 2).map((pick) => ({
+      // ExoPlayer natively follows 302 redirect from $/download to signed HTTP 206 MP4 stream
+      url: `https://odysee.com/$/download/${encodeURIComponent(pick.name)}/${pick.claimId}`,
+      userAgent: UA_HEADER,
+      videoId: `od_${pick.claimId.slice(0, 10)}`,
+      source: 'odysee',
+      format: pick.isAudio ? 'mp3' : 'mp4',
+      bitrateKbps: pick.isAudio ? 192 : 128,
+      qualityScore: pick.isAudio ? 16 : 13,
+      durationSec: pick.durSec,
+      ext: pick.isAudio ? 'mp3' : 'mp4',
+      mimeType: pick.isAudio ? 'audio/mpeg' : 'video/mp4',
+    }));
+    nativeOdyseeCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveDailymotionCandidatesNative(
+  title: string,
+  artist: string,
+  expectedDurationSec?: number,
+  forceRefresh = false,
+): Promise<NativeAudioCandidate[]> {
+  if (!isNative() || !title.trim()) return [];
+  const cleanTitle = cleanLyricsTrackTitle(title) || title;
+  const primaryArtist = artist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || artist;
+  const wantLive = isWantLiveTrack(title);
+  const wantArtistNorm = normalizeMatchKey(primaryArtist);
+  const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${wantLive ? 'live' : 'studio'}`;
+  if (!forceRefresh) {
+    const c = nativeDailymotionCache.get(cacheKey);
+    if (c && Date.now() - c.ts < 20 * 60 * 1000) return c.candidates;
+  }
+  try {
+    const q = primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle;
+    const sr = await httpRequestText(
+      `https://api.dailymotion.com/videos?search=${encodeURIComponent(q)}&limit=6&fields=id,title,duration,channel,owner.screenname`,
+      { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2400 },
+    );
+    if (!sr.ok || !sr.text) return [];
+    const sj = JSON.parse(sr.text) as {
+      list?: Array<{ id?: string; title?: string; duration?: number; channel?: string; 'owner.screenname'?: string }>;
+    };
+    const hits = (sj.list ?? []).filter((v) => {
+      if (!v.id || !v.title) return false;
+      const dur = Number(v.duration || 0);
+      if (dur < 55 || dur > 600) return false;
+      if (v.channel && v.channel !== 'music' && !wantLive) return false;
+      if (hasUnwantedNativeFullVariant(title, v.title)) return false;
+      if (v['owner.screenname'] && hasUnwantedNativeScVariant(title, v['owner.screenname'])) return false;
+      const stripped = v.title
+        .replace(/^\s*[^–—-]+?\s*[–—-]\s+/, (m) => {
+          const left = normalizeMatchKey(m.replace(/[–—-]+/g, ''));
+          return wantArtistNorm && left && (left.includes(wantArtistNorm) || wantArtistNorm.includes(left))
+            ? ''
+            : m;
+        })
+        .replace(/\(\s*(?:official\s+)?video\s*\)/gi, '')
+        .trim();
+      if (!isStrictNativeTrackTitleMatch(cleanTitle, stripped || v.title, primaryArtist).matched) return false;
+      if (wantArtistNorm && !normalizeMatchKey(`${v.title} ${v['owner.screenname'] || ''}`).includes(wantArtistNorm)) {
+        return false;
+      }
+      if (expectedDurationSec && expectedDurationSec > 45 && Math.abs(dur - expectedDurationSec) > 15) {
+        return false;
+      }
+      return true;
+    });
+    const out: NativeAudioCandidate[] = [];
+    for (const h of hits.slice(0, 1)) {
+      const meta = await httpRequestText(
+        `https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(h.id!)}`,
+        { headers: { 'User-Agent': UA_HEADER }, timeoutMs: 2400 },
+      );
+      if (!meta.ok || !meta.text) continue;
+      const mj = JSON.parse(meta.text) as { qualities?: { auto?: Array<{ url?: string }> } };
+      const m3u8Url = mj.qualities?.auto?.[0]?.url;
+      if (m3u8Url && m3u8Url.startsWith('https://')) {
+        out.push({
+          url: m3u8Url,
+          userAgent: UA_HEADER,
+          videoId: `pt_hls_dm_${h.id}`, // ExoPlayer handles HLS natively
+          source: 'dailymotion',
+          format: 'aac-hls',
+          bitrateKbps: 128,
+          qualityScore: 10,
+          durationSec: Math.round(Number(h.duration || 0)),
+          ext: 'm3u8',
+          mimeType: 'application/x-mpegURL',
+        });
+      }
+    }
+    nativeDailymotionCache.set(cacheKey, { ts: Date.now(), candidates: out });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 async function resolveDeepOpenArchivesNative(
   title: string,
   artist: string,
   durationSec?: number,
   forceRefresh = false,
+  album?: string,
 ): Promise<NativeAudioCandidate[]> {
-  const [ia, pt, bc, fw, wm] = await Promise.all([
+  const [od, ia, pt, bc, fw, wm, dm] = await Promise.all([
+    resolveOdyseeCandidatesNative(title, artist, durationSec, forceRefresh, album),
     resolveInternetArchiveCandidatesNative(title, artist, durationSec, forceRefresh),
     resolvePeerTubeCandidatesNative(title, artist, durationSec, forceRefresh),
     resolveBandcampCandidatesNative(title, artist, durationSec, forceRefresh),
     resolveFunkwhaleCandidatesNative(title, artist, durationSec, forceRefresh),
     resolveWikimediaCandidatesNative(title, artist, durationSec, forceRefresh),
+    resolveDailymotionCandidatesNative(title, artist, durationSec, forceRefresh),
   ]);
-  return sortCandidatesByQuality([...ia, ...fw, ...wm, ...bc, ...pt]);
+  return sortCandidatesByQuality([...ia, ...fw, ...wm, ...bc, ...pt, ...od, ...dm]);
 }
 
 export async function resolveBestDownloadableAudioNative(
@@ -3990,10 +4213,11 @@ export async function resolveBestDownloadableAudioNative(
   album?: string,
 ): Promise<NativeAudioCandidate | null> {
   if (!title.trim()) return null;
-  const [ia, aud, sc, pt, bc, fw, wm] = await Promise.all([
+  const [ia, aud, sc, od, pt, bc, fw, wm] = await Promise.all([
     resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, false),
     resolveAudiusCandidatesNative(title, artist || '', durationSec, false),
     resolveSoundCloudCandidatesNative(title, artist || '', durationSec, false, album),
+    resolveOdyseeCandidatesNative(title, artist || '', durationSec, false, album),
     resolvePeerTubeCandidatesNative(title, artist || '', durationSec, false),
     resolveBandcampCandidatesNative(title, artist || '', durationSec, false),
     resolveFunkwhaleCandidatesNative(title, artist || '', durationSec, false),
@@ -4006,6 +4230,7 @@ export async function resolveBestDownloadableAudioNative(
     ...aud,
     ...bc,
     ...pt.filter((c) => !c.videoId.startsWith('pt_hls_')),
+    ...od,
     ...sc.filter((c) => !c.videoId.startsWith('sc_hls_')),
   ]);
   if (downloadable.length > 0) return downloadable[0];
@@ -4020,55 +4245,59 @@ export async function resolveAltDirectAudioCandidatesNative(
   album?: string,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || !title.trim()) return [];
-  const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh, album);
-  const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh);
+  const scPromise = resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh, album).catch(() => [] as NativeAudioCandidate[]);
+  const audPromise = resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => [] as NativeAudioCandidate[]);
 
-  let scResult: NativeAudioCandidate[] = [];
-  let audResult: NativeAudioCandidate[] = [];
-
-  // Tier 1: return IMMEDIATELY as soon as either fast source (Audius or SoundCloud) finds a studio match — 0ms stall!
-  const first = await new Promise<'sc' | 'aud' | 'done'>((resolve) => {
-    let scDone = false;
-    let audDone = false;
+  // Overlapping fast race: start Tier 1 immediately; if neither yields a studio match within 650ms,
+  // launch ALL Tier 2 open sources (Odysee, IA, Bandcamp, PeerTube, Funkwhale, Wikimedia, Dailymotion) in parallel!
+  return new Promise<NativeAudioCandidate[]>((resolve) => {
     let settled = false;
-    const finish = (kind: 'sc' | 'aud' | 'done') => {
+    let pending = 2;
+    let tier2Started = false;
+    const finish = (list: NativeAudioCandidate[]) => {
       if (settled) return;
       settled = true;
-      resolve(kind);
+      if (tier2Timer !== null) window.clearTimeout(tier2Timer);
+      resolve(list);
     };
-    const checkDone = () => {
-      if (scDone && audDone) finish('done');
+    const track = (p: Promise<NativeAudioCandidate[]>) => {
+      void p.then((res) => {
+        if (settled) return;
+        const sorted = sortCandidatesByQuality([...res]);
+        if (sorted.length > 0) {
+          finish(sorted);
+          return;
+        }
+        pending -= 1;
+        if (pending === 0) {
+          if (!tier2Started) startTier2();
+          else finish([]);
+        }
+      });
     };
-    void scPromise
-      .then((res) => {
-        scDone = true;
-        scResult = res;
-        if (res.length > 0) finish('sc');
-        else checkDone();
-      })
-      .catch(() => {
-        scDone = true;
-        checkDone();
-      });
-    void audPromise
-      .then((res) => {
-        audDone = true;
-        audResult = res;
-        if (res.length > 0) finish('aud');
-        else checkDone();
-      })
-      .catch(() => {
-        audDone = true;
-        checkDone();
-      });
+    const startTier2 = () => {
+      if (tier2Started || settled) return;
+      tier2Started = true;
+      if (tier2Timer !== null) {
+        window.clearTimeout(tier2Timer);
+        tier2Timer = null;
+      }
+      const deepProbs = [
+        resolveOdyseeCandidatesNative(title, artist || '', durationSec, forceRefresh, album).catch(() => []),
+        resolveInternetArchiveCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+        resolveBandcampCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+        resolvePeerTubeCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+        resolveFunkwhaleCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+        resolveWikimediaCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+        resolveDailymotionCandidatesNative(title, artist || '', durationSec, forceRefresh).catch(() => []),
+      ];
+      pending += deepProbs.length;
+      for (const dp of deepProbs) track(dp);
+    };
+    let tier2Timer: number | null = window.setTimeout(startTier2, 650);
+    track(scPromise);
+    track(audPromise);
   });
-
-  if (first !== 'done') {
-    return sortCandidatesByQuality([...audResult, ...scResult]);
-  }
-
-  // Tier 2: search ALL open-source archives in parallel (IA, PeerTube, Bandcamp, Funkwhale, Wikimedia)
-  return resolveDeepOpenArchivesNative(title, artist || '', durationSec, forceRefresh);
 }
 
 export async function resolveNativeDirectAudioCandidates(
@@ -4077,6 +4306,7 @@ export async function resolveNativeDirectAudioCandidates(
   artist?: string,
   durationSec?: number,
   forceRefresh = false,
+  album?: string,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || (videoIds.length === 0 && !title)) return [];
   const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 2);
@@ -4202,7 +4432,7 @@ export async function resolveNativeDirectAudioCandidates(
 
   // Only start fast SoundCloud & Audius lookups in parallel; Internet Archive runs strictly as fallback (or for downloads)
   const scPromise = title
-    ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh)
+    ? resolveSoundCloudCandidatesNative(title, artist || '', durationSec, forceRefresh, album)
     : Promise.resolve<NativeAudioCandidate[]>([]);
   const audPromise = title
     ? resolveAudiusCandidatesNative(title, artist || '', durationSec, forceRefresh)

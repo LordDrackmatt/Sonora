@@ -194,8 +194,21 @@ export async function resolveTrackStreamOnServer(
   hasFallback: boolean;
   streamMode: 'full' | 'fallback' | 'none';
   isDirect?: boolean;
+  source?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  errorDetail?: string;
+  sourcesChecked?: string[];
 }> {
-  if (!hasBackendServer()) return { hasFull: false, hasFallback: false, streamMode: 'none' };
+  if (!hasBackendServer()) {
+    return {
+      hasFull: false,
+      hasFallback: false,
+      streamMode: 'none',
+      errorCode: 'NO_BACKEND',
+      errorMessage: 'Sin servidor de resolución disponible.',
+    };
+  }
   try {
     const params = new URLSearchParams({ title, artist });
     if (videoIds.length > 0) params.set('ids', videoIds.slice(0, 3).join(','));
@@ -209,17 +222,28 @@ export async function resolveTrackStreamOnServer(
       params.set('fallbackUrl', fallbackUrl);
     }
     const resp = await fetch(apiUrl(`/api/catalog/resolve-stream?${params.toString()}`), {
-      signal: AbortSignal.timeout(3800),
+      signal: AbortSignal.timeout(8500),
     });
     const ct = resp.headers.get('content-type') || '';
     if (!resp.ok || !ct.includes('application/json')) {
-      return { hasFull: false, hasFallback: false, streamMode: 'none' };
+      return {
+        hasFull: false,
+        hasFallback: false,
+        streamMode: 'none',
+        errorCode: `HTTP_${resp.status}`,
+        errorMessage: `El servidor respondió con estado ${resp.status} al buscar el audio.`,
+      };
     }
     const data = (await resp.json()) as {
       hasFull?: boolean;
       hasFallback?: boolean;
       streamMode?: 'full' | 'fallback' | 'none';
       isDirect?: boolean;
+      source?: string;
+      errorCode?: string;
+      errorMessage?: string;
+      errorDetail?: string;
+      sourcesChecked?: string[];
     };
     const hasFull = Boolean(data.hasFull);
     const hasFallback = Boolean(data.hasFallback);
@@ -228,9 +252,23 @@ export async function resolveTrackStreamOnServer(
       hasFallback,
       streamMode: data.streamMode ?? (hasFull ? 'full' : hasFallback ? 'fallback' : 'none'),
       isDirect: Boolean(data.isDirect),
+      source: data.source,
+      errorCode: data.errorCode,
+      errorMessage: data.errorMessage,
+      errorDetail: data.errorDetail,
+      sourcesChecked: data.sourcesChecked,
     };
-  } catch {
-    return { hasFull: false, hasFallback: false, streamMode: 'none' };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      hasFull: false,
+      hasFallback: false,
+      streamMode: 'none',
+      errorCode: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      errorMessage: isTimeout
+        ? 'Tiempo de espera agotado buscando la canción en los servidores abiertos.'
+        : 'Error de red al conectar con el servidor de audio.',
+    };
   }
 }
 
@@ -309,6 +347,7 @@ export async function fetchFullTrackDirectAudioCandidates(
   artist?: string,
   durationSec?: number,
   forceRefresh = false,
+  album?: string,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNativeApp() || (videoIds.length === 0 && !title)) return [];
   try {
@@ -318,6 +357,7 @@ export async function fetchFullTrackDirectAudioCandidates(
       artist,
       durationSec,
       forceRefresh,
+      album,
     );
   } catch {
     return [];
