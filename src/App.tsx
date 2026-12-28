@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   BadgeCheck,
   Check,
   ChevronDown,
@@ -25,6 +26,7 @@ import {
   Play,
   Plus,
   Radio,
+  RotateCcw,
   Search,
   Shuffle,
   Trash2,
@@ -83,6 +85,7 @@ import type {
   ReleaseType,
   RepeatMode,
   Track,
+  TrackPlaybackError,
   ViewMode,
 } from './types/music';
 
@@ -435,6 +438,11 @@ export default function App() {
     { mode: 'create' } | { mode: 'edit'; playlist: Playlist } | null
   >(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [trackErrors, setTrackErrors] = useState<Record<string, TrackPlaybackError>>({});
+  const [selectedTrackError, setSelectedTrackError] = useState<TrackPlaybackError | null>(null);
+  const consecutiveErrorsRef = useRef(0);
+  const isAutoSkippingRef = useRef(false);
+  const autoSkipTimerRef = useRef<number | null>(null);
   const [githubZipModalOpen, setGithubZipModalOpen] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [githubZipError, setGithubZipError] = useState<string | null>(null);
@@ -933,6 +941,15 @@ export default function App() {
   }, []);
 
   const playTrackNow = useCallback((track: Track, contextList?: Track[]) => {
+    if (autoSkipTimerRef.current !== null) {
+      window.clearTimeout(autoSkipTimerRef.current);
+      autoSkipTimerRef.current = null;
+    }
+    if (isAutoSkippingRef.current) {
+      isAutoSkippingRef.current = false;
+    } else {
+      consecutiveErrorsRef.current = 0;
+    }
     shuffleNextIdRef.current = null;
     setTracksById((prev) => (prev[track.id] ? prev : { ...prev, [track.id]: track }));
     if (contextList && contextList.length > 0) {
@@ -1018,11 +1035,76 @@ export default function App() {
       (pos, dur) => {
         setPositionSec(pos);
         setDurationSec(dur);
+        if (pos >= 1.5) {
+          consecutiveErrorsRef.current = 0;
+          const activeId = playbackRef.current.currentTrackId;
+          if (activeId) {
+            setTrackErrors((prev) => {
+              if (!prev[activeId]) return prev;
+              const next = { ...prev };
+              delete next[activeId];
+              return next;
+            });
+          }
+        }
       },
       () => {
         handleNextTrack();
       },
-      (msg) => {
+      (msg, info) => {
+        const state = playbackRef.current;
+        const failedId = info?.track?.id ?? state.currentTrackId;
+        const failedTrack =
+          info?.track ??
+          (failedId
+            ? tracksById[failedId] ?? state.playbackContext.find((t) => t.id === failedId)
+            : undefined);
+
+        if (failedTrack) {
+          const errEntry: TrackPlaybackError = {
+            trackId: failedTrack.id,
+            title: failedTrack.title,
+            artist: failedTrack.artist,
+            album: failedTrack.album,
+            code: info?.code || 'PLAYBACK_ERROR',
+            message: msg,
+            detail: info?.detail,
+            sourcesChecked: info?.sourcesChecked,
+            timestamp: Date.now(),
+          };
+          setTrackErrors((prev) => ({ ...prev, [failedTrack.id]: errEntry }));
+        }
+
+        // Auto-skip to the next track if available, with loop protection
+        const remainingCount =
+          state.queue.length + Math.max(0, state.playbackContext.length - 1);
+        const curIdx = state.playbackContext.findIndex((t) => t.id === state.currentTrackId);
+        const hasNextInList =
+          state.queue.length > 0 ||
+          (state.repeatMode !== 'one' &&
+            ((curIdx >= 0 && curIdx + 1 < state.playbackContext.length) ||
+              (state.repeatMode === 'all' && state.playbackContext.length > 1) ||
+              (state.shuffle && state.playbackContext.length > 1)));
+        const maxSkips = Math.min(Math.max(remainingCount, 1), 8);
+
+        if (hasNextInList && consecutiveErrorsRef.current < maxSkips) {
+          consecutiveErrorsRef.current += 1;
+          showToast(
+            failedTrack
+              ? `Error en «${failedTrack.title}» — pasando a la siguiente`
+              : 'Error al reproducir — pasando a la siguiente',
+          );
+          if (autoSkipTimerRef.current !== null) window.clearTimeout(autoSkipTimerRef.current);
+          autoSkipTimerRef.current = window.setTimeout(() => {
+            autoSkipTimerRef.current = null;
+            isAutoSkippingRef.current = true;
+            handleNextTrack();
+          }, 260);
+          return;
+        }
+
+        consecutiveErrorsRef.current = 0;
+        isAutoSkippingRef.current = false;
         setIsPlaying(false);
         showToast(msg);
       },
@@ -3955,6 +4037,8 @@ export default function App() {
                           onOpenArtist={(name) => void openArtist(name)}
                           onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
                           onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                          trackErrors={trackErrors}
+                          onInspectTrackError={(err) => setSelectedTrackError(err)}
                           showAlbumColumn={false}
                         />
                       </div>
@@ -4060,6 +4144,8 @@ export default function App() {
                         onOpenArtist={(name) => void openArtist(name)}
                         onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
                         onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                        trackErrors={trackErrors}
+                        onInspectTrackError={(err) => setSelectedTrackError(err)}
                       />
                     </section>
                   )}
@@ -4144,6 +4230,8 @@ export default function App() {
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
                   onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                  trackErrors={trackErrors}
+                  onInspectTrackError={(err) => setSelectedTrackError(err)}
                   emptyMessage="Aún no tienes canciones guardadas. Pulsa + en cualquier canción o importa tus favoritos."
                 />
               </div>
@@ -4293,6 +4381,8 @@ export default function App() {
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
                   onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                  trackErrors={trackErrors}
+                  onInspectTrackError={(err) => setSelectedTrackError(err)}
                   emptyMessage="Esta playlist está vacía."
                 />
               </div>
@@ -4422,6 +4512,8 @@ export default function App() {
                             void openAlbum(name, artistHint || artistName, aid)
                           }
                           onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                          trackErrors={trackErrors}
+                          onInspectTrackError={(err) => setSelectedTrackError(err)}
                         />
                         {artistTracks.length > 5 && (
                           <button
@@ -4687,6 +4779,8 @@ export default function App() {
                           void openAlbum(name, artistHint || album?.artist, aid || currentView.albumId)
                         }
                         onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                        trackErrors={trackErrors}
+                        onInspectTrackError={(err) => setSelectedTrackError(err)}
                       />
 
                       {(formattedReleaseDate || dynAlbum?.label || dynAlbum?.copyright) && (
@@ -5710,9 +5804,93 @@ export default function App() {
         </div>
       )}
 
+      {/* Track Playback Error Detail Modal */}
+      {selectedTrackError && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setSelectedTrackError(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#1f1f1f] border border-amber-500/30 rounded-xl shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertCircle className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white truncate">
+                    {selectedTrackError.title}
+                  </h3>
+                  <p className="text-xs text-zinc-400 truncate">
+                    {selectedTrackError.artist}
+                    {selectedTrackError.album ? ` · ${selectedTrackError.album}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedTrackError(null)}
+                aria-label="Cerrar"
+                className="p-1 text-zinc-400 hover:text-white rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-black/40 border border-white/10 rounded-lg p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-amber-300">Motivo del error</span>
+                <span className="text-[10px] font-mono text-zinc-400 bg-white/10 px-2 py-0.5 rounded">
+                  {selectedTrackError.code}
+                </span>
+              </div>
+              <p className="text-sm text-zinc-100 leading-snug">{selectedTrackError.message}</p>
+              {selectedTrackError.detail && (
+                <p className="text-xs text-zinc-400 leading-relaxed">{selectedTrackError.detail}</p>
+              )}
+              {selectedTrackError.sourcesChecked && selectedTrackError.sourcesChecked.length > 0 && (
+                <p className="text-[11px] text-zinc-500 pt-1">
+                  Fuentes consultadas: {selectedTrackError.sourcesChecked.join(', ')}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedTrackError(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-zinc-300 hover:text-white bg-white/10 hover:bg-white/15 rounded-full transition-colors"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const tr = tracksById[selectedTrackError.trackId];
+                  const id = selectedTrackError.trackId;
+                  setSelectedTrackError(null);
+                  setTrackErrors((prev) => {
+                    const next = { ...prev };
+                    delete next[id];
+                    return next;
+                  });
+                  if (tr) playTrackNow(tr);
+                }}
+                className="px-4 py-2 text-xs font-bold text-black bg-[#1ed760] hover:bg-[#1fdf64] rounded-full inline-flex items-center gap-1.5 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reintentar</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Subtle Toast */}
       {toastMsg && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-[#1ed760] text-black text-xs font-bold rounded-full shadow-2xl">
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-[#1ed760] text-black text-xs font-bold rounded-full shadow-2xl max-w-[90vw] truncate">
           {toastMsg}
         </div>
       )}
