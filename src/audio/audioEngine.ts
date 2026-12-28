@@ -207,6 +207,7 @@ class SonoraAudioEngine {
     }>
   >();
   private htmlCutoffRetriedGen = -1;
+  private serverStreamFailedGen = -1;
   private playGeneration = 0;
 
   private currentTrack: Track | null = null;
@@ -2277,117 +2278,143 @@ class SonoraAudioEngine {
 
         let earlyYt: NativeAudioCandidate[] = [];
         let earlyAlt: NativeAudioCandidate[] = [];
+        let ytSettled = false;
+        let altSettled = false;
+        const searchStartMs = Date.now();
+        const TOTAL_SEARCH_BUDGET_MS = 10000;
 
-        // Start playback IMMEDIATELY as soon as ANY full-length candidate arrives (0ms grace for SC/Audius/YT)
-        const winner = await new Promise<'yt' | 'alt' | 'timeout'>((resolve) => {
-          let settled = false;
-          const done = (kind: 'yt' | 'alt' | 'timeout') => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(hardTimeout);
-            resolve(kind);
-          };
-          const hardTimeout = window.setTimeout(() => done('timeout'), 1400);
-          void ytCandidatesPromise
-            .then((cands) => {
-              earlyYt = cands;
-              if (cands.length > 0) done('yt');
-            })
-            .catch(() => {});
-          void directAltPromise
-            .then((cands) => {
-              earlyAlt = cands;
-              if (cands.length > 0) done('alt');
-            })
-            .catch(() => {});
-        });
+        const ytTracked = ytCandidatesPromise
+          .then((cands) => {
+            earlyYt = cands;
+            return cands;
+          })
+          .catch(() => [] as NativeAudioCandidate[])
+          .finally(() => {
+            ytSettled = true;
+          });
+
+        const altTracked = directAltPromise
+          .then((cands) => {
+            earlyAlt = cands;
+            return cands;
+          })
+          .catch(() => [] as NativeAudioCandidate[])
+          .finally(() => {
+            altSettled = true;
+          });
+
+        const waitForFirstCandidates = (
+          budgetMs: number,
+          ignoreYt = false,
+          ignoreAlt = false,
+        ): Promise<'yt' | 'alt' | 'done' | 'timeout'> =>
+          new Promise((resolve) => {
+            if (!ignoreYt && earlyYt.length > 0) {
+              resolve('yt');
+              return;
+            }
+            if (!ignoreAlt && earlyAlt.length > 0) {
+              resolve('alt');
+              return;
+            }
+            if ((ignoreYt || ytSettled) && (ignoreAlt || altSettled)) {
+              resolve('done');
+              return;
+            }
+            let settled = false;
+            const finish = (kind: 'yt' | 'alt' | 'done' | 'timeout') => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timer);
+              resolve(kind);
+            };
+            const timer = window.setTimeout(() => finish('timeout'), Math.max(200, budgetMs));
+            if (!ignoreYt && !ytSettled) {
+              void ytTracked.then((cands) => {
+                if (cands.length > 0) finish('yt');
+                else if (ignoreAlt || altSettled) finish('done');
+              });
+            }
+            if (!ignoreAlt && !altSettled) {
+              void altTracked.then((cands) => {
+                if (cands.length > 0) finish('alt');
+                else if (ignoreYt || ytSettled) finish('done');
+              });
+            }
+          });
+
+        const triedUrls = new Set<string>();
+        const allFoundCandidates: NativeAudioCandidate[] = [];
+        const tryCandidatesList = async (list: NativeAudioCandidate[]): Promise<boolean> => {
+          const fresh = list.filter((c) => c?.url && !triedUrls.has(c.url));
+          if (fresh.length === 0) return false;
+          for (const c of fresh) {
+            triedUrls.add(c.url);
+            allFoundCandidates.push(c);
+          }
+          for (let i = 0; i < fresh.length; i += 1) {
+            const cand = fresh[i];
+            if (
+              await this.playNativeAudioStream(
+                cand.url,
+                track,
+                startSec,
+                gen,
+                cand.userAgent || NATIVE_VR_USER_AGENT,
+                resolvedVideoIds,
+                fresh.slice(i),
+              )
+            ) {
+              this.prefetchedNativeCandidates.set(cacheKey, {
+                ts: Date.now(),
+                candidates: mergeUnique([fresh.slice(i), allFoundCandidates]),
+                videoIds: resolvedVideoIds,
+              });
+              return true;
+            }
+            if (this.playGeneration !== gen || !this.isPlaying) return true;
+          }
+          return false;
+        };
+
+        // Start playback IMMEDIATELY (0ms wait) on the first non-empty candidate from either YT or open archives.
+        // Never kill slow mobile searches at 2.3s — allow up to 10s total across both sources!
+        let winner = await waitForFirstCandidates(TOTAL_SEARCH_BUDGET_MS);
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
-        let candidates: NativeAudioCandidate[] = [];
-        if (winner === 'yt' && earlyYt.length > 0) {
-          candidates = mergeUnique([earlyYt, earlyAlt]);
-        } else if (winner === 'alt' && earlyAlt.length > 0) {
-          const altProg = earlyAlt.filter(
-            (c) => !c.videoId.startsWith('sc_hls_') && !c.videoId.startsWith('pt_hls_'),
-          );
-          const altHls = earlyAlt.filter(
-            (c) => c.videoId.startsWith('sc_hls_') || c.videoId.startsWith('pt_hls_'),
-          );
-          candidates = mergeUnique([altProg, earlyYt, altHls]);
-        } else {
-          candidates = mergeUnique([earlyYt, earlyAlt]);
-          if (candidates.length === 0) {
-            candidates = await new Promise<NativeAudioCandidate[]>((resolve) => {
-              let settled = false;
-              let ytDone = false;
-              let altDone = false;
-              const finish = (list: NativeAudioCandidate[]) => {
-                if (settled) return;
-                settled = true;
-                window.clearTimeout(secTimer);
-                resolve(list);
-              };
-              const secTimer = window.setTimeout(
-                () => finish(mergeUnique([earlyYt, earlyAlt])),
-                900,
-              );
-              const checkAll = () => {
-                if (ytDone && altDone) finish(mergeUnique([earlyYt, earlyAlt]));
-              };
-              void ytCandidatesPromise
-                .then((y) => {
-                  ytDone = true;
-                  earlyYt = y;
-                  if (y.length > 0) finish(mergeUnique([y, earlyAlt]));
-                  else checkAll();
-                })
-                .catch(() => {
-                  ytDone = true;
-                  checkAll();
-                });
-              void directAltPromise
-                .then((a) => {
-                  altDone = true;
-                  earlyAlt = a;
-                  if (a.length > 0) finish(mergeUnique([earlyYt, a]));
-                  else checkAll();
-                })
-                .catch(() => {
-                  altDone = true;
-                  checkAll();
-                });
-            });
+        if (winner === 'yt' || winner === 'alt') {
+          const orderedFirst =
+            winner === 'yt'
+              ? mergeUnique([earlyYt, earlyAlt])
+              : mergeUnique([
+                  earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_') && !c.videoId.startsWith('pt_hls_')),
+                  earlyYt,
+                  earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_') || c.videoId.startsWith('pt_hls_')),
+                ]);
+          if (await tryCandidatesList(orderedFirst)) return;
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+
+          // If the first winner's candidates all failed in ExoPlayer, wait for the OTHER promise if still running!
+          const remainingBudget = TOTAL_SEARCH_BUDGET_MS - (Date.now() - searchStartMs);
+          if (remainingBudget > 250 && (!ytSettled || !altSettled)) {
+            winner = await waitForFirstCandidates(
+              remainingBudget,
+              winner === 'yt' && earlyYt.length > 0 && ytSettled,
+              winner === 'alt' && earlyAlt.length > 0 && altSettled,
+            );
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (winner === 'yt' || winner === 'alt') {
+              if (await tryCandidatesList(mergeUnique([earlyYt, earlyAlt]))) return;
+              if (this.playGeneration !== gen || !this.isPlaying) return;
+            }
           }
         }
+
+        // Try any late-arriving candidates we haven't tested yet
+        if (await tryCandidatesList(mergeUnique([earlyYt, earlyAlt]))) return;
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
         const videoIds = resolvedVideoIds;
-        if (candidates.length > 0) {
-          this.prefetchedNativeCandidates.set(cacheKey, {
-            ts: Date.now(),
-            candidates,
-            videoIds,
-          });
-        }
-        for (let i = 0; i < candidates.length; i += 1) {
-          const cand = candidates[i];
-          if (!cand?.url) continue;
-          if (
-            await this.playNativeAudioStream(
-              cand.url,
-              track,
-              startSec,
-              gen,
-              cand.userAgent || NATIVE_VR_USER_AGENT,
-              videoIds,
-              candidates.slice(i),
-            )
-          ) {
-            return;
-          }
-          if (this.playGeneration !== gen || !this.isPlaying) return;
-        }
-
         if (hasBackendServer()) {
           const proxyFullUrl = buildTrackStreamUrl({
             videoIds,
@@ -2412,15 +2439,22 @@ class SonoraAudioEngine {
           if (this.playGeneration !== gen || !this.isPlaying) return;
         }
 
+        const timedOut = !ytSettled || !altSettled;
         // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
-          'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
+          timedOut
+            ? 'Tiempo de espera agotado buscando la canción en los servidores abiertos.'
+            : allFoundCandidates.length > 0
+              ? 'Se encontró la canción, pero el servidor de audio rechazó la reproducción.'
+              : 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
           {
             track,
-            code: 'NOT_FOUND',
-            detail: 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
+            code: timedOut ? 'TIMEOUT' : allFoundCandidates.length > 0 ? 'STREAM_ERROR' : 'NOT_FOUND',
+            detail: timedOut
+              ? 'La búsqueda en móvil tardó más de 10 segundos en responder. Pulsa Reintentar o comprueba la conexión.'
+              : 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
             sourcesChecked: [
               'YouTube Music',
               'SoundCloud',
@@ -2463,6 +2497,8 @@ class SonoraAudioEngine {
           const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, fastWinner.st.videoIds);
           if (fullOk) return;
           if (this.playGeneration !== gen || !this.isPlaying) return;
+          this.serverStreamFailedGen = gen;
+          this.prefetchedStreamMap.delete(this.getFullTrackCacheKey(track));
           if (!isMobileAudioFirst) this.holdHtmlAudioSession();
         }
 
@@ -2510,7 +2546,7 @@ class SonoraAudioEngine {
           const resolvedStatus = await this.resolveServerStreamCached(track, videoIds);
           if (this.playGeneration !== gen || !this.isPlaying) return;
 
-          if (resolvedStatus.hasFull && resolvedStatus.isDirect) {
+          if (this.serverStreamFailedGen !== gen && resolvedStatus.hasFull && resolvedStatus.isDirect) {
             const fullUrl = buildTrackStreamUrl({
               videoIds,
               title: track.title,
@@ -2522,6 +2558,7 @@ class SonoraAudioEngine {
             const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, videoIds);
             if (fullOk) return;
             if (this.playGeneration !== gen || !this.isPlaying) return;
+            this.serverStreamFailedGen = gen;
             if (!isMobileAudioFirst) this.holdHtmlAudioSession();
           }
 
@@ -2531,7 +2568,7 @@ class SonoraAudioEngine {
             }
           }
 
-          if (resolvedStatus.hasFull) {
+          if (this.serverStreamFailedGen !== gen && resolvedStatus.hasFull) {
             const fullUrl = buildTrackStreamUrl({
               videoIds,
               title: track.title,
@@ -2543,6 +2580,7 @@ class SonoraAudioEngine {
             const fullOk = await this.playHtmlAudioStream(fullUrl, track, startSec, gen, videoIds);
             if (fullOk) return;
             if (this.playGeneration !== gen || !this.isPlaying) return;
+            this.serverStreamFailedGen = gen;
             if (!isMobileAudioFirst) this.holdHtmlAudioSession();
           }
 
@@ -2745,7 +2783,7 @@ class SonoraAudioEngine {
             return;
           }
         }
-        if (resolvedStatus.hasFull) {
+        if (this.serverStreamFailedGen !== gen && resolvedStatus.hasFull) {
           const proxyFullUrl = buildTrackStreamUrl({
             videoIds: this.ytResumeCandidates,
             title: track.title,
@@ -2769,6 +2807,7 @@ class SonoraAudioEngine {
             this.ytResumeCandidates,
           );
           if (ok) return;
+          this.serverStreamFailedGen = gen;
         }
       }
       // Never play 30s previewUrl or fetchFallbackAudioUrl for real music tracks
