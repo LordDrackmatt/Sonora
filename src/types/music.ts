@@ -137,3 +137,16 @@ export interface HistoryItem {
   coverUrl: string;
   playedAtMs: number;
 }
+
+export interface TrackPlaybackError {
+  trackId: string;
+  title: string;
+  artist: string;
+  album?: string;
+  code: string;
+  message: string;
+  detail?: string;
+  sourcesChecked?: string[];
+  timestamp: number;
+}
+
