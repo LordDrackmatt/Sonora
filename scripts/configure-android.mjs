@@ -233,15 +233,21 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import android.util.Base64;
 import android.util.Log;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -305,6 +311,7 @@ public class SonoraMediaService extends Service {
     private String currentTitle = "Sonora";
     private String currentArtist = "";
     private volatile String currentUserAgent = "";
+    private volatile String currentPlayUrl = "";
     private float currentVolume = 0.78f;
     private boolean currentMuted = false;
     private boolean currentIsLive = false;
@@ -628,10 +635,40 @@ public class SonoraMediaService extends Service {
                 nativePlayerActive = false;
                 errorGeneration = myGen;
                 String msg = error != null ? error.getErrorCodeName() : "exo_error";
-                String detailMsg = (error != null && error.getCause() != null && error.getCause().getMessage() != null)
-                    ? error.getCause().getMessage()
-                    : "";
-                lastErrorMessage = detailMsg.isEmpty() ? msg : (msg + " (" + detailMsg + ")");
+                StringBuilder detailSb = new StringBuilder();
+                if (error != null) {
+                    Throwable cause = error.getCause();
+                    int depth = 0;
+                    while (cause != null && depth < 3) {
+                        if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                            HttpDataSource.InvalidResponseCodeException httpErr =
+                                (HttpDataSource.InvalidResponseCodeException) cause;
+                            if (detailSb.length() > 0) detailSb.append(" / ");
+                            detailSb.append("HTTP ").append(httpErr.responseCode);
+                        } else if (cause.getMessage() != null && !cause.getMessage().trim().isEmpty()) {
+                            if (detailSb.length() > 0) detailSb.append(" / ");
+                            detailSb.append(cause.getMessage().trim());
+                        } else {
+                            if (detailSb.length() > 0) detailSb.append(" / ");
+                            detailSb.append(cause.getClass().getSimpleName());
+                        }
+                        cause = cause.getCause();
+                        depth++;
+                    }
+                    if (detailSb.length() == 0 && error.getMessage() != null && !error.getMessage().trim().isEmpty()) {
+                        detailSb.append(error.getMessage().trim());
+                    }
+                }
+                String hostNote = "";
+                try {
+                    if (currentPlayUrl != null && currentPlayUrl.startsWith("http")) {
+                        String h = Uri.parse(currentPlayUrl).getHost();
+                        if (h != null && !h.isEmpty()) hostNote = " [" + h + "]";
+                    }
+                } catch (Exception ignored) {
+                }
+                String detailMsg = detailSb.toString();
+                lastErrorMessage = (detailMsg.isEmpty() ? msg : (msg + " (" + detailMsg + ")")) + hostNote;
                 Log.e("SonoraMedia", "onPlayerError gen=" + myGen + " code=" + lastErrorMessage, error);
                 notifyEvent("error", myGen, "exo_" + lastErrorMessage);
             }
@@ -825,6 +862,16 @@ public class SonoraMediaService extends Service {
             applyVolumeToPlayer();
 
             String cleanUrl = url.trim();
+            currentPlayUrl = cleanUrl;
+            String lowerClean = cleanUrl.toLowerCase(Locale.US);
+            if (
+                lowerClean.startsWith("https://")
+                    && (lowerClean.contains("dailymotion.com") || lowerClean.contains("dmcdn.net"))
+                    && lowerClean.contains(".m3u8")
+            ) {
+                prepareDailymotionHlsAsync(cleanUrl, currentUserAgent, startSec, isLive, loop, myGen);
+                return;
+            }
             Uri itemUri;
             boolean effectiveLoop = loop;
             if (cleanUrl.startsWith("data:audio/wav;base64,")) {
@@ -867,6 +914,168 @@ public class SonoraMediaService extends Service {
         }
     }
 
+    private String fetchTextWithRedirects(String urlStr, String ua, String referer) throws Exception {
+        String current = urlStr;
+        for (int hops = 0; hops < 4; hops++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent", ua);
+            conn.setRequestProperty("Accept", "*/*");
+            if (referer != null && !referer.isEmpty()) {
+                conn.setRequestProperty("Referer", referer);
+                conn.setRequestProperty("Origin", "https://www.dailymotion.com");
+            }
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) throw new Exception("DM_REDIRECT_EMPTY");
+                current = new URL(new URL(current), loc).toString().split("#")[0];
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new Exception("DM_HTTP_" + code);
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\\n');
+                }
+            } finally {
+                conn.disconnect();
+            }
+            return current + "\\n---SONORA_BODY---\\n" + sb.toString();
+        }
+        throw new Exception("DM_TOO_MANY_REDIRECTS");
+    }
+
+    private void prepareDailymotionHlsAsync(
+        final String rawUrl,
+        final String ua,
+        final double startSec,
+        final boolean isLive,
+        final boolean loop,
+        final long myGen
+    ) {
+        final String effUa = (ua != null && !ua.trim().isEmpty()) ? ua.trim() : "Sonora/1.1 (Linux; Android)";
+        new Thread(() -> {
+            String targetBaseUrl = rawUrl.split("#")[0];
+            String playlistBody = null;
+            String errNote = "";
+            try {
+                String fetched = fetchTextWithRedirects(targetBaseUrl, effUa, "https://www.dailymotion.com/");
+                String[] parts = fetched.split("\\n---SONORA_BODY---\\n", 2);
+                targetBaseUrl = parts[0];
+                playlistBody = parts.length > 1 ? parts[1] : "";
+
+                // If master playlist, follow the best variant stream and strip #cell=...
+                if (playlistBody.contains("#EXT-X-STREAM-INF")) {
+                    String[] lines = playlistBody.split("\\\\r?\\\\n");
+                    long bestBw = -1;
+                    String bestVar = null;
+                    for (int i = 0; i < lines.length; i++) {
+                        String ln = lines[i].trim();
+                        if (ln.startsWith("#EXT-X-STREAM-INF:")) {
+                            long bw = 0;
+                            int idx = ln.toUpperCase(Locale.US).indexOf("BANDWIDTH=");
+                            if (idx >= 0) {
+                                String rest = ln.substring(idx + 10);
+                                int end = 0;
+                                while (end < rest.length() && Character.isDigit(rest.charAt(end))) end++;
+                                if (end > 0) {
+                                    try { bw = Long.parseLong(rest.substring(0, end)); } catch (Exception ignored) {}
+                                }
+                            }
+                            if (i + 1 < lines.length) {
+                                String nextLn = lines[i + 1].trim();
+                                if (!nextLn.isEmpty() && !nextLn.startsWith("#")) {
+                                    String absVar = new URL(new URL(targetBaseUrl), nextLn).toString().split("#")[0];
+                                    if (bw >= bestBw) {
+                                        bestBw = bw;
+                                        bestVar = absVar;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (bestVar != null && !bestVar.isEmpty()) {
+                        String varFetched = fetchTextWithRedirects(bestVar, effUa, "https://www.dailymotion.com/");
+                        String[] vParts = varFetched.split("\\n---SONORA_BODY---\\n", 2);
+                        targetBaseUrl = vParts[0];
+                        playlistBody = vParts.length > 1 ? vParts[1] : "";
+                    }
+                }
+
+                // Rewrite relative segment URLs (e.g., ../../../frag(1)/...ts) into absolute HTTPS URLs
+                if (playlistBody != null && playlistBody.contains("#EXTM3U")) {
+                    URL base = new URL(targetBaseUrl);
+                    StringBuilder out = new StringBuilder();
+                    for (String rawLine : playlistBody.split("\\\\r?\\\\n")) {
+                        String ln = rawLine.trim();
+                        if (ln.isEmpty()) continue;
+                        if (ln.startsWith("#")) {
+                            out.append(ln).append('\\n');
+                        } else {
+                            String absSeg = new URL(base, ln).toString().split("#")[0];
+                            out.append(absSeg).append('\\n');
+                        }
+                    }
+                    File cacheDir = getCacheDir();
+                    File[] oldFiles = cacheDir.listFiles((dir, name) -> name.startsWith("sonora_dm_") && name.endsWith(".m3u8"));
+                    if (oldFiles != null) {
+                        for (File old : oldFiles) old.delete();
+                    }
+                    File m3u8File = new File(cacheDir, "sonora_dm_" + myGen + ".m3u8");
+                    try (FileOutputStream fos = new FileOutputStream(m3u8File)) {
+                        fos.write(out.toString().getBytes(StandardCharsets.UTF_8));
+                    }
+                    final Uri localPlaylistUri = Uri.fromFile(m3u8File);
+                    final String resolvedBase = targetBaseUrl;
+                    SERVICE_MAIN_HANDLER.post(() -> {
+                        if (activeGeneration != myGen || !nativePlayerActive) return;
+                        try {
+                            ensureExoPlayer();
+                            currentPlayUrl = resolvedBase;
+                            currentLoop = loop;
+                            clearNextTrackInternalOnlyFields();
+                            MediaSource dmSource = buildMediaSourceForUrl(localPlaylistUri, resolvedBase, effUa, "sonora_curr:" + myGen);
+                            exoPlayer.setRepeatMode(Player.REPEAT_MODE_OFF);
+                            long initialPosMs = (!isLive && startSec > 0.5) ? Math.round(startSec * 1000.0) : C.TIME_UNSET;
+                            exoPlayer.setMediaSource(dmSource, initialPosMs);
+                            exoPlayer.setPlayWhenReady(activePlaying);
+                            exoPlayer.prepare();
+                        } catch (Exception ex) {
+                            nativePrepared = false;
+                            nativePlayerActive = false;
+                            errorGeneration = myGen;
+                            lastErrorMessage = "DM_EXO_PREPARE (" + (ex.getMessage() != null ? ex.getMessage() : "err") + ")";
+                            notifyEvent("error", myGen, "exo_" + lastErrorMessage);
+                        }
+                    });
+                    return;
+                }
+                errNote = "DM_INVALID_M3U8";
+            } catch (Exception ex) {
+                errNote = ex.getMessage() != null && !ex.getMessage().trim().isEmpty()
+                    ? ex.getMessage().trim()
+                    : ex.getClass().getSimpleName();
+            }
+            final String finalErr = errNote;
+            SERVICE_MAIN_HANDLER.post(() -> {
+                if (activeGeneration != myGen || !nativePlayerActive) return;
+                nativePrepared = false;
+                nativePlayerActive = false;
+                errorGeneration = myGen;
+                lastErrorMessage = "DM_FETCH (" + finalErr + ")";
+                notifyEvent("error", myGen, "exo_" + lastErrorMessage);
+            });
+        }, "sonora-dm-hls").start();
+    }
+
     private MediaSource buildMediaSourceForUrl(Uri itemUri, String rawUrl, String ua, String mediaId) {
         final String effectiveUa = (ua != null && !ua.trim().isEmpty())
             ? ua.trim()
@@ -878,6 +1087,7 @@ public class SonoraMediaService extends Service {
             reqHeaders.put("Referer", "https://odysee.com/");
         } else if (lowerUrl.contains("dailymotion.com") || lowerUrl.contains("dmcdn.net")) {
             reqHeaders.put("Referer", "https://www.dailymotion.com/");
+            reqHeaders.put("Origin", "https://www.dailymotion.com");
         }
         DataSource.Factory httpFactory = () -> new DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
