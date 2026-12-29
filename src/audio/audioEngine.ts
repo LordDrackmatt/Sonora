@@ -1779,7 +1779,13 @@ class SonoraAudioEngine {
         resolve(player);
       };
 
-      const timeout = window.setTimeout(() => finish(null), 6000);
+      const timeout = window.setTimeout(() => {
+        const staleIframe = document.getElementById('sonora-yt-iframe');
+        if (staleIframe && !this.ytPlayer) {
+          staleIframe.remove();
+        }
+        finish(null);
+      }, 9000);
 
       const mountPlayer = () => {
         if (!window.YT?.Player) {
@@ -1843,7 +1849,7 @@ class SonoraAudioEngine {
             },
           },
         });
-        this.ytPlayer = player;
+        void player;
       };
 
       if (window.YT?.Player) {
@@ -1868,7 +1874,10 @@ class SonoraAudioEngine {
         document.head.appendChild(script);
       }
     }).then((player) => {
-      if (!player) this.ytReadyPromise = null;
+      if (!player) {
+        this.ytReadyPromise = null;
+        this.ytPlayer = null;
+      }
       return player;
     });
 
@@ -2984,22 +2993,70 @@ class SonoraAudioEngine {
           if (this.playGeneration !== gen || !this.isPlaying) return;
         }
 
+        // Final fallback on Android APK: if we found real YouTube videoIds (e.g. direct googlevideo
+        // returned HTTP 403 or was skipped by circuit breaker), always try YouTube IFrame Player
+        // before giving up or emitting a misleading NOT_FOUND.
+        if (
+          resolvedVideoIds.length > 0 &&
+          !document.hidden &&
+          this.nativeYtIframeFallbackGen !== gen &&
+          this.ytFailedGen !== gen
+        ) {
+          this.nativeYtIframeFallbackGen = gen;
+          const ytPlayer = await this.ensureYouTubePlayer();
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          if (ytPlayer) {
+            this.nativePendingFallbackError = {
+              gen,
+              track,
+              message: 'Se encontró la canción, pero el reproductor móvil no pudo iniciarla.',
+              code: 'STREAM_ERROR',
+              detail: ytDirectBlocked
+                ? 'Streams directos de YouTube bloqueados temporalmente (HTTP 403).'
+                : 'No se obtuvieron streams directos reproducibles de YouTube.',
+              sourcesChecked: [
+                'YouTube Music',
+                'SoundCloud',
+                'Audius',
+                'Odysee',
+                'Internet Archive',
+                'Bandcamp',
+                'PeerTube',
+                'Funkwhale',
+                'Wikimedia',
+                'Dailymotion',
+              ],
+            };
+            this.lastYtErrorCode = null;
+            this.syncAndroidNativeMedia(true, track);
+            if (this.startYouTubePlayback(resolvedVideoIds, ytPlayer, startSec, gen)) {
+              return;
+            }
+            this.nativePendingFallbackError = null;
+          }
+        }
+
         const timedOut = !ytSettled || !altSettled;
+        const foundAnyStreamOrId = allFoundCandidates.length > 0 || resolvedVideoIds.length > 0;
         // 30-second previews are completely disabled for real music tracks
         this.isPlaying = false;
         this.syncAndroidNativeMedia(false, track);
         this.onErrorCb?.(
           timedOut
             ? 'Tiempo de espera agotado buscando la canción en los servidores abiertos.'
-            : allFoundCandidates.length > 0
-              ? 'Se encontró la canción, pero el servidor de audio rechazó la reproducción.'
+            : foundAnyStreamOrId
+              ? 'Se encontró la canción, pero ningún servidor de audio pudo reproducirla en el móvil.'
               : 'No se encontró una versión completa original para esta canción (vistas previas de 30s desactivadas).',
           {
             track,
-            code: timedOut ? 'TIMEOUT' : allFoundCandidates.length > 0 ? 'STREAM_ERROR' : 'NOT_FOUND',
+            code: timedOut ? 'TIMEOUT' : foundAnyStreamOrId ? 'STREAM_ERROR' : 'NOT_FOUND',
             detail: timedOut
               ? 'La búsqueda en móvil tardó más de 10 segundos en responder. Pulsa Reintentar o comprueba la conexión.'
-              : 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
+              : resolvedVideoIds.length > 0 && allFoundCandidates.length === 0
+                ? ytDirectBlocked
+                  ? 'YouTube directo bloqueado temporalmente (HTTP 403) y YouTube IFrame no pudo iniciarse en el móvil.'
+                  : 'Se encontró la canción en YouTube Music, pero no entregó audio reproducible (posible bloqueo regional o restricción de edad).'
+                : 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
             sourcesChecked: [
               'YouTube Music',
               'SoundCloud',
