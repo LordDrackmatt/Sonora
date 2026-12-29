@@ -2301,8 +2301,15 @@ export async function resolveFullTrackNative(
     let sorted = pickSorted();
     let finalList: string[];
     if (isNative()) {
+      // If the track has a parenthetical subtitle (e.g. "Historias prohibidas (Nos tiramos a joder)"),
+      // include subtitle-less official candidates too so age-gated primary uploads don't leave us empty.
+      if (targetBaseTitleNoParensNorm && sorted.length < 5) {
+        const fallbackQ = primaryArtist ? `${primaryArtist} ${baseTitleNoParens}` : baseTitleNoParens;
+        await runYtmQuery(fallbackQ);
+        sorted = pickSorted();
+      }
       // Android ExoPlayer uses direct Innertube audio streams, never iframe embeds — skip slow embed HTML probes
-      finalList = sorted.slice(0, 3).map((c) => c.videoId);
+      finalList = sorted.slice(0, 5).map((c) => c.videoId);
     } else {
       const checkedPlayable = new Map<string, boolean>();
       const probePlayable = async (list: CandidateVideo[]): Promise<CandidateVideo[]> => {
@@ -4729,7 +4736,9 @@ export async function resolveNativeDirectAudioCandidates(
   album?: string,
 ): Promise<NativeAudioCandidate[]> {
   if (!isNative() || (videoIds.length === 0 && !title)) return [];
-  const validIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 2);
+  const allValidIds = videoIds.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 5);
+  const validIds = allValidIds.slice(0, 2);
+  const extraValidIds = allValidIds.slice(2);
   if (forceRefresh) {
     for (const vid of validIds) directAudioCandidatesCache.delete(vid);
   }
@@ -4918,6 +4927,33 @@ export async function resolveNativeDirectAudioCandidates(
             if (cand.url && !seenBatchUrls.has(cand.url)) {
               seenBatchUrls.add(cand.url);
               perBatch.push(cand);
+            }
+          }
+        }
+      }
+      // If the top 2 videoIds returned 0 streams (e.g. age-gated LOGIN_REQUIRED), retry backup videoIds!
+      if (perBatch.length === 0 && extraValidIds.length > 0) {
+        const extraPrimary = await Promise.all(
+          extraValidIds.flatMap((vid) => primaryClients.map((cfg) => queryClient(vid, cfg, visitorData, apiKey))),
+        );
+        for (const list of extraPrimary) {
+          for (const cand of list) {
+            if (cand.url && !seenBatchUrls.has(cand.url)) {
+              seenBatchUrls.add(cand.url);
+              perBatch.push(cand);
+            }
+          }
+        }
+        if (perBatch.length === 0) {
+          const extraFb = await Promise.all(
+            extraValidIds.map((vid) => queryClient(vid, fallbackClient, visitorData, apiKey)),
+          );
+          for (const list of extraFb) {
+            for (const cand of list) {
+              if (cand.url && !seenBatchUrls.has(cand.url)) {
+                seenBatchUrls.add(cand.url);
+                perBatch.push(cand);
+              }
             }
           }
         }
