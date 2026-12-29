@@ -127,6 +127,7 @@ export async function fetchFullTrackVideoIds(
   artist: string,
   durationSec?: number,
   album?: string,
+  forceRefresh = false,
 ): Promise<string[]> {
   if (hasBackendServer()) {
     try {
@@ -136,6 +137,9 @@ export async function fetchFullTrackVideoIds(
       }
       if (album && album.trim()) {
         params.set('album', album.trim().slice(0, 140));
+      }
+      if (forceRefresh) {
+        params.set('refresh', '1');
       }
       const resp = await fetch(apiUrl(`/api/catalog/full-track?${params.toString()}`), {
         signal: AbortSignal.timeout(4800),
@@ -152,7 +156,7 @@ export async function fetchFullTrackVideoIds(
     if (!isNativeApp()) return [];
   }
 
-  return resolveFullTrackNative(title, artist, durationSec, album);
+  return resolveFullTrackNative(title, artist, durationSec, album, forceRefresh);
 }
 
 export function buildTrackStreamUrl(opts: {

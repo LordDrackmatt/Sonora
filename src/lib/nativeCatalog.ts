@@ -1817,54 +1817,153 @@ export async function resolveFullTrackNative(
   rawArtist: string,
   durationSecRaw = 0,
   rawAlbum = '',
+  forceRefresh = false,
 ): Promise<string[]> {
   if (!rawTitle.trim()) return [];
   const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : 0;
-  const primaryArtist =
-    rawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\sx\s/i)[0].trim() || rawArtist;
-  const cleanTitle = cleanLyricsTrackTitle(rawTitle) || rawTitle;
-  const cleanAlbum = cleanExpectedAlbumNative(rawAlbum);
+  const cleanRawTitle = rawTitle.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+  const cleanRawArtist = rawArtist.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+  const cleanRawAlbum = rawAlbum.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+
+  const allArtists = cleanRawArtist
+    .split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\s;\s|\s×\s|\sx\s/i)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+  const primaryArtist = allArtists[0] || cleanRawArtist;
+  const allArtistNorms = allArtists.map((a) => normalizeMatchKey(a)).filter((a) => a.length >= 2);
+  const cleanTitle = cleanLyricsTrackTitle(cleanRawTitle) || cleanRawTitle;
+  const cleanAlbum = cleanExpectedAlbumNative(cleanRawAlbum);
   const targetAlbumNorm = normalizeMatchKey(cleanAlbum);
-  const normWantRaw = normalizeClassificationText(`${rawTitle} ${rawAlbum}`);
+  const normWantRaw = normalizeClassificationText(`${cleanRawTitle} ${cleanRawAlbum}`);
+  const normWantContext = normalizeClassificationText(`${cleanRawTitle} ${cleanRawArtist} ${cleanRawAlbum}`);
   const wantLive = /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concierto|en\s+concierto|in\s+concert|concert|unplugged|mtv\s+unplugged|tiny\s+desk|bootleg|acustico|acustica|acoustic|sesion|sesiones|session|sessions|kexp|bbc\s+sessions?)\b/i.test(
     normWantRaw,
   );
+  const isClassicalOrEnsemble =
+    /\b(wind\s+ensemble|concert\s+band|brass\s+band|military\s+band|symphony|symphonic|orchestra|orchestral|philharmonic|philharmonia|chamber\s+ensemble|chamber\s+orchestra|string\s+quartet|piano\s+trio|brass\s+quintet|woodwind\s+quintet|choir|chorus|choral|opera|oratorio|cantata|requiem|concerto|sonata|toccata|interlude|overture|symphony\s+no|op\s+\d+|bwv\s+\d+|mvt\s+\d+|mov\s+\d+)\b/i.test(
+      normWantContext,
+    ) || /:\s*(?:[ivx]{1,4}|\d{1,2})\.\s+[a-z]/i.test(cleanRawTitle);
+
+  const normalizeMovementText = (raw: string): string => {
+    const romanMap: Record<string, string> = {
+      i: '1',
+      ii: '2',
+      iii: '3',
+      iv: '4',
+      v: '5',
+      vi: '6',
+      vii: '7',
+      viii: '8',
+      ix: '9',
+      x: '10',
+    };
+    return raw
+      .replace(/[\u00a0\u2000-\u200b]+/g, ' ')
+      .replace(/(?:^|[:\-–—(,\s])(x|ix|viii|vii|vi|iv|iii|ii|v|i)\.\s+/gi, (match, rom: string) => {
+        const num = romanMap[rom.toLowerCase()];
+        return num ? match.replace(new RegExp(`${rom}\\.`, 'i'), `${num}.`) : match;
+      });
+  };
+
   const cacheKey = `${normalizeMatchKey(cleanTitle)}::${normalizeArtistKey(primaryArtist)}::${targetAlbumNorm}::${
     expectedDuration > 0 ? Math.round(expectedDuration / 10) : 0
   }::${wantLive ? 'live' : 'studio'}`;
 
-  const cached = fullTrackCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
-    return cached.videoIds;
+  if (!forceRefresh) {
+    const cached = fullTrackCache.get(cacheKey);
+    if (cached && cached.videoIds.length > 0) {
+      return cached.videoIds;
+    }
+  } else {
+    fullTrackCache.delete(cacheKey);
   }
 
   const wantRemix = /\b(remix|mix|rework|dub|version)\b/i.test(normWantRaw);
   const wantAltAudio = /\b(karaoke|instrumental|cover|tributo|tribute|piano)\b/i.test(normWantRaw);
   const targetTitleNorm = normalizeMatchKey(cleanTitle);
+  const targetTitleMoveNorm = normalizeMatchKey(normalizeMovementText(cleanTitle));
   const targetArtistNorm = normalizeMatchKey(primaryArtist);
 
   const LIVE_TITLE_RE =
     /\b(live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|en\s+concert|concierto|en\s+concierto|in\s+concert|concert|festival|unplugged|mtv\s+unplugged|tiny\s+desk|npr|bootleg|soundboard|sbd|audience\s+recording|fancam|fan\s+cam|on\s+stage|recital|live\s+at|live\s+from|live\s+in|live\s+on|live\s+session|live\s+sessions|live\s+version|sesion|sesiones|session|sessions|acustico|acustica|acoustic|en\s+gira|world\s+tour|on\s+tour|(?:gira|tour)\s+(?:19|20)\d{2}|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|woodstock|wembley|madison\s+square|wizink|palau\s+sant\s+jordi|red\s+rocks|o2\s+arena|budokan|vina\s+del\s+mar|bbc\s+sessions?|kexp|soundcheck)\b/i;
-  const LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b/;
+  const LIVE_DATE_RE = /\b(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])\b|\b(?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])[-./](?:19|20)\d{2}\b/;
   const LIVE_CHANNEL_RE =
     /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|live\s+at|concierto|festival|bootleg|soundboard)\b/i;
-  const ALT_BAD_RE =
-    /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
+  const ALT_BAD_RE = isClassicalOrEnsemble
+    ? /\b(karaoke|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|reddit)\b/i
+    : /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
   const COMPILATION_ALBUM_RE =
     /\b(greatest\s+hits|best\s+of|anthology|essential|ultimate\s+collection|soundtrack|bso|ost|decades\s+of|hits\s+of)\b/i;
 
-  const isLiveVideoCandidate = (titleText: string, channelText: string, albumText = ''): boolean => {
+  const matchesEnsembleTokens = (candNorm: string, wantNorm: string): boolean => {
+    const stop = new Set(['the', 'and', 'for', 'with', 'from', 'music', 'school', 'of', 'in', 'at']);
+    const wantWords = wantNorm.split(/\s+/).filter((w) => w.length >= 4 && !stop.has(w));
+    if (wantWords.length < 2) return false;
+    let hits = 0;
+    for (const w of wantWords) {
+      if (candNorm.includes(w)) hits += 1;
+    }
+    return hits / wantWords.length >= 0.7;
+  };
+
+  const matchListedArtist = (channelText: string, titleText: string): { matched: boolean; isPrimary: boolean } => {
+    const candChannelNorm = normalizeMatchKey(channelText || '');
+    const candTitleNorm = normalizeMatchKey(titleText || '');
+    for (let i = 0; i < allArtists.length; i += 1) {
+      const a = allArtists[i];
+      const aNorm = allArtistNorms[i];
+      if (!aNorm) continue;
+      if (
+        artistNamesMatch(channelText || '', a) ||
+        candChannelNorm.includes(aNorm) ||
+        candTitleNorm.includes(aNorm) ||
+        (aNorm.length >= 16 && matchesEnsembleTokens(candChannelNorm, aNorm))
+      ) {
+        return { matched: true, isPrimary: i === 0 };
+      }
+    }
+    return { matched: false, isPrimary: false };
+  };
+
+  const isTitleExactOrMovementMatch = (rawCandTitle: string): boolean => {
+    const cleanCandNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle);
+    const candTitleNorm = normalizeMatchKey(rawCandTitle);
+    if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) return true;
+    const cleanCandMove = normalizeMatchKey(normalizeMovementText(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle));
+    const candMove = normalizeMatchKey(normalizeMovementText(rawCandTitle));
+    return cleanCandMove === targetTitleMoveNorm || candMove === targetTitleMoveNorm;
+  };
+
+  const isLiveVideoCandidate = (
+    titleText: string,
+    channelText: string,
+    albumText = '',
+    opts?: { isMusicShelf?: boolean; durationSec?: number },
+  ): boolean => {
     const nt = normalizeClassificationText(titleText || '');
     const nc = normalizeClassificationText(channelText || '');
     const na = normalizeClassificationText(albumText || '');
-    return (
+    const titleOrChannelLive =
       LIVE_TITLE_RE.test(nt) ||
       LIVE_CHANNEL_RE.test(nc) ||
-      LIVE_TITLE_RE.test(na) ||
       LIVE_DATE_RE.test(titleText || '') ||
-      LIVE_DATE_RE.test(channelText || '') ||
-      LIVE_DATE_RE.test(albumText || '')
-    );
+      LIVE_DATE_RE.test(channelText || '');
+    if (titleOrChannelLive) return true;
+    const albumIsLive = LIVE_TITLE_RE.test(na) || LIVE_DATE_RE.test(albumText || '');
+    if (!albumIsLive) return false;
+    if (opts?.isMusicShelf && isTitleExactOrMovementMatch(titleText)) {
+      const durDiff =
+        expectedDuration > 45 && opts.durationSec
+          ? Math.abs(opts.durationSec - expectedDuration)
+          : 999;
+      if (isClassicalOrEnsemble && matchListedArtist(channelText, titleText).matched && durDiff <= 10) {
+        return false;
+      }
+      if (matchListedArtist(channelText, titleText).matched && durDiff <= 3) {
+        return false;
+      }
+    }
+    return true;
   };
 
   interface CandidateVideo {
@@ -1884,11 +1983,12 @@ export async function resolveFullTrackNative(
     const rawCandAlbum = cand.album || '';
     const normCandFull = normalizeClassificationText(rawCandTitle);
     const normCandAlbum = normalizeClassificationText(rawCandAlbum);
-    const cleanCandNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandTitle) || rawCandTitle);
-    const candTitleNorm = normalizeMatchKey(rawCandTitle);
     const candChannelNorm = normalizeMatchKey(cand.channel || '');
     const candAlbumNorm = normalizeMatchKey(cleanLyricsTrackTitle(rawCandAlbum) || rawCandAlbum);
-    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '', rawCandAlbum);
+    const candIsLive = isLiveVideoCandidate(rawCandTitle, cand.channel || '', rawCandAlbum, {
+      isMusicShelf: cand.isMusicShelf,
+      durationSec: cand.durationSec,
+    });
 
     if (
       !wantAltAudio &&
@@ -1909,7 +2009,7 @@ export async function resolveFullTrackNative(
     ) {
       score -= 220;
     }
-    if (!/\s[x×]\s|\bvs\.?\b/i.test(rawTitle) && /\s[x×]\s|\bvs\.?\b/i.test(rawCandTitle)) {
+    if (!/\s[x×]\s|\bvs\.?\b/i.test(cleanRawTitle) && /\s[x×]\s|\bvs\.?\b/i.test(rawCandTitle)) {
       score -= 180;
     }
     if (!wantLive && candIsLive) {
@@ -1919,28 +2019,33 @@ export async function resolveFullTrackNative(
       score += 30;
     }
 
-    if (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm) {
+    const exactTitleMatch = isTitleExactOrMovementMatch(rawCandTitle);
+    if (exactTitleMatch) {
       score += 56;
-    } else if (isStrictNativeTrackTitleMatch(cleanTitle, rawCandTitle, primaryArtist).matched) {
+    } else if (
+      allArtists.some((a) => isStrictNativeTrackTitleMatch(cleanTitle, rawCandTitle, a).matched) ||
+      isStrictNativeTrackTitleMatch(
+        normalizeMovementText(cleanTitle),
+        normalizeMovementText(rawCandTitle),
+        primaryArtist,
+      ).matched
+    ) {
       score += 42;
     } else {
       score -= 180;
     }
 
-    if (targetArtistNorm) {
-      if (
-        artistNamesMatch(cand.channel || '', primaryArtist) ||
-        candChannelNorm.includes(targetArtistNorm) ||
-        candTitleNorm.includes(targetArtistNorm)
-      ) {
-        score += 46;
+    if (allArtistNorms.length > 0) {
+      const artistCheck = matchListedArtist(cand.channel || '', rawCandTitle);
+      if (artistCheck.matched) {
+        score += artistCheck.isPrimary ? 46 : 42;
       } else {
         score -= 140;
       }
-      if (candChannelNorm.endsWith('topic') || candChannelNorm.includes(`${targetArtistNorm} topic`)) {
+      if (candChannelNorm.endsWith('topic') || (targetArtistNorm && candChannelNorm.includes(`${targetArtistNorm} topic`))) {
         score += 55;
       }
-      if (cand.isMusicShelf && (cleanCandNorm === targetTitleNorm || candTitleNorm === targetTitleNorm)) {
+      if (cand.isMusicShelf && exactTitleMatch) {
         score += 22;
       }
       if (/\b(official audio|audio oficial|topic)\b/i.test(normCandFull)) {
@@ -1957,6 +2062,7 @@ export async function resolveFullTrackNative(
     }
 
     if (cand.durationSec) {
+      const maxDefaultDur = isClassicalOrEnsemble ? 1200 : 540;
       if (cand.durationSec < 50 && (!expectedDuration || expectedDuration >= 50)) {
         score -= 200;
       } else if (expectedDuration > 45) {
@@ -1965,7 +2071,7 @@ export async function resolveFullTrackNative(
         else if (diff <= 10) score += 26;
         else if (diff <= 18) score += 4;
         else score -= 110;
-      } else if (cand.durationSec > 90 && cand.durationSec < 540) {
+      } else if (cand.durationSec > 90 && cand.durationSec < maxDefaultDur) {
         score += 10;
       }
     }
@@ -2038,7 +2144,7 @@ export async function resolveFullTrackNative(
         const base = { videoId: vid, title, channel, album: albumPart, durationSec, isMusicShelf: true };
         candidatesById.set(vid, {
           ...base,
-          isLive: isLiveVideoCandidate(title, channel, albumPart),
+          isLive: isLiveVideoCandidate(title, channel, albumPart, { isMusicShelf: true, durationSec }),
           score: scoreCandidate(base),
         });
       }
@@ -2046,9 +2152,19 @@ export async function resolveFullTrackNative(
 
     let hadAlbumFallback = false;
     await runYtmQuery(searchQuery);
-    if (candidatesById.size === 0 && cleanAlbum) {
+    const midScore = Array.from(candidatesById.values()).reduce((max, c) => Math.max(max, c.score), -999);
+    if ((candidatesById.size === 0 || midScore < 55) && cleanAlbum) {
       hadAlbumFallback = true;
       await runYtmQuery(baseQuery);
+    }
+    const afterBaseScore = Array.from(candidatesById.values()).reduce((max, c) => Math.max(max, c.score), -999);
+    if (afterBaseScore < 55 && allArtists.length > 1) {
+      const ensembleArtist =
+        allArtists.slice(1).find((a) => /ensemble|orchestra|band|symphony|choir|philharmonic/i.test(a)) ||
+        allArtists[1];
+      if (ensembleArtist && ensembleArtist.toLowerCase() !== primaryArtist.toLowerCase()) {
+        await runYtmQuery(`${cleanTitle} ${ensembleArtist}`);
+      }
     }
 
     const bestYtmScore = Array.from(candidatesById.values()).reduce(
@@ -2131,7 +2247,13 @@ export async function resolveFullTrackNative(
         .map((c) => c.videoId);
     }
 
-    fullTrackCache.set(cacheKey, { ts: Date.now(), videoIds: finalList });
+    if (finalList.length > 0) {
+      if (fullTrackCache.size > 2000) {
+        const oldestKey = fullTrackCache.keys().next().value;
+        if (oldestKey) fullTrackCache.delete(oldestKey);
+      }
+      fullTrackCache.set(cacheKey, { ts: Date.now(), videoIds: finalList });
+    }
     return finalList;
   } catch {
     return [];
@@ -2168,6 +2290,7 @@ export interface NativeAudioCandidate {
   durationSec?: number;
   ext?: string;
   mimeType?: string;
+  isVerifiedOfficial?: boolean;
 }
 
 const directAudioCandidatesCache = new Map<
@@ -2226,7 +2349,7 @@ function extractCandidatesFromPlayerResponse(
   const pushUrl = (url?: string) => {
     if (!url || seen.has(url)) return;
     seen.add(url);
-    out.push({ url, userAgent, videoId, source: 'youtube' });
+    out.push({ url, userAgent, videoId, source: 'youtube', isVerifiedOfficial: true });
   };
 
   const adaptive = res.streamingData?.adaptiveFormats ?? [];
@@ -2466,10 +2589,72 @@ const NATIVE_SC_VARIANT_KEYWORDS = [
   'spanish version',
   'english version',
   'version en',
+  'drummer',
+  'drums',
+  'baterista',
+  'bateria',
+  'guitarist',
+  'guitarrista',
+  'bassist',
+  'bajista',
+  'bassyt',
+  'bass tab',
+  'drumless',
+  'guitarless',
+  'bassless',
+  'drop b',
+  'drop c',
+  'drop d',
+  'drop a',
+  'standard tuning',
+  'half step',
+  'tuning',
+  'mix mastering',
+  'mix and mastering',
+  'remastered by',
+  'fan mix',
+  'fan made',
+  'fanmade',
+  'my mix',
+  'amateur',
+  'reupload',
+  'mp3 70k',
+  'mp3 64k',
+  '70k',
+  '64k',
+  'treatment',
+  'slowed down',
+  'pitched',
+  'pitch',
+  'vocal only',
+  'no vocals',
+  'no drums',
+  'no guitar',
+  'no bass',
+  'jam track',
+  'practice track',
+  'edits',
+  'reggae',
+  'regueton',
+  'reggaeton',
+  'metal version',
+  'rock version',
+  'punk version',
+  'lofi',
+  'lo fi',
+  '528hz',
+  '528 hz',
+  'bass boost',
+  'ai cover',
 ];
 
+const NATIVE_USERNAME_COVER_RE =
+  /\b(drummer|drum|drums|baterista|bateria|guitarist|guitarrista|bassist|bajista|bassyt|bass|pianist|violinist|vocalist|cover|covers|karaoke|tribute|tributo|remix|rmx|edits|dj|bootleg|live|midi|chiptune|8bit)\b/i;
+
+const NATIVE_LOW_QUALITY_RE = /(?:^|[^a-z0-9])(mp3[\s_-]*(?:48|56|64|70|80|96)k|low\s*quality|bad\s*quality|recorded\s*on\s*phone)(?![a-z0-9])/i;
+
 const NATIVE_TAG_BAD_RE =
-  /\b(cover|covers|ai\s*cover|drum\s*cover|guitar\s*cover|bass\s*cover|vocal\s*cover|piano\s*cover|acoustic\s*cover|tribute|tributo|karaoke|instrumental|remix|rmx|mashup|bootleg|midi|mid|general\s*midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s*tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|musicbox|famitracker|polyphonic|ringtone|live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concert|concierto|unplugged|soundboard|fancam|slowed|sped\s*up|speed\s*up|nightcore|reverb|bass\s*boosted|backing\s*track|play\s*along|playalong|minus\s*one|stems|multitrack|isolated|reddit|sequencer|synthesized|electronic\s+rendering|lullaby|cuna|vaporwave|daycore|doomer)\b/i;
+  /\b(cover|covers|ai\s*cover|drum\s*cover|guitar\s*cover|bass\s*cover|vocal\s*cover|piano\s*cover|acoustic\s*cover|drummer|drumless|guitarless|bassless|drop\s*[abcd]|tuning|mix\s*(?:&|and)\s*mastering|fan\s*mix|amateur|tribute|tributo|karaoke|instrumental|remix|rmx|mashup|bootleg|midi|mid|general\s*midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s*tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|musicbox|famitracker|polyphonic|ringtone|live|directo|en\s+directo|en\s+vivo|ao\s+vivo|dal\s+vivo|concert|concierto|unplugged|soundboard|fancam|slowed|sped\s*up|speed\s*up|nightcore|reverb|bass\s*boost(?:ed)?|backing\s*track|play\s*along|playalong|minus\s*one|stems|multitrack|isolated|reddit|sequencer|synthesized|electronic\s+rendering|lullaby|cuna|vaporwave|daycore|doomer|reggae)\b/i;
 
 const NATIVE_MIDI_SYNTH_RE =
   /\b(midi|mid|general\s*midi|midi\s*file|midi\s*version|midi\s*cover|musescore|lilypond|timidity|fluidsynth|soundfont|synthesia|sequencer|electronic\s+rendering|synthesized|8-?\s*bit|16-?\s*bit|chiptune|chip\s*tune|famitracker|music\s*box|musicbox|polyphonic|kar|cdg|ringtone)\b/i;
@@ -2640,8 +2825,20 @@ function stripEditorialBracketsNative(raw: string): string {
     .trim();
 }
 
+function hasSuspiciousUploaderName(wantArtist: string, uploaderName: string): boolean {
+  if (!uploaderName) return false;
+  const wantArtNorm = normalizeMatchKey(wantArtist);
+  const upNorm = normalizeMatchKey(uploaderName);
+  const match = upNorm.match(NATIVE_USERNAME_COVER_RE);
+  if (!match) return false;
+  return !wantArtNorm.includes(match[0]);
+}
+
 function hasUnwantedNativeFullVariant(wantTitle: string, candidateRawTitle: string): boolean {
   if (hasUnwantedNativeScVariant(wantTitle, candidateRawTitle)) return true;
+  if (NATIVE_LOW_QUALITY_RE.test(candidateRawTitle) && !NATIVE_LOW_QUALITY_RE.test(wantTitle)) {
+    return true;
+  }
   const wantNorm = normalizeClassificationText(wantTitle);
   const candLower = candidateRawTitle.toLowerCase();
   const extraPatterns: Array<[RegExp, RegExp]> = [
@@ -2782,7 +2979,7 @@ async function resolveSoundCloudCandidatesNative(
       duration?: number;
       policy?: string;
       tag_list?: string;
-      user?: { username?: string };
+      user?: { username?: string; verified?: boolean };
       publisher_metadata?: { artist?: string; album_title?: string };
       media?: {
         transcodings?: Array<{
@@ -2798,6 +2995,7 @@ async function resolveSoundCloudCandidatesNative(
         trackId: string;
         transcodingUrl: string;
         isHls: boolean;
+        isVerifiedOfficial: boolean;
       }> = [];
 
       for (const item of items) {
@@ -2806,8 +3004,12 @@ async function resolveSoundCloudCandidatesNative(
           continue;
         }
         if (!expectedDurationSec && durMs > 460000) continue;
-        if (hasUnwantedNativeScVariant(title, item.title)) continue;
-        if (item.user?.username && hasUnwantedNativeScVariant(title, item.user.username)) {
+        if (hasUnwantedNativeFullVariant(title, item.title)) continue;
+        if (
+          item.user?.username &&
+          (hasUnwantedNativeScVariant(title, item.user.username) ||
+            hasSuspiciousUploaderName(primaryArtist, item.user.username))
+        ) {
           continue;
         }
         if (item.publisher_metadata?.album_title && hasUnwantedNativeScVariant(`${title} ${cleanAlbum}`, item.publisher_metadata.album_title)) {
@@ -2913,17 +3115,26 @@ async function resolveSoundCloudCandidatesNative(
         }
 
         const isHls = chosen.format?.protocol === 'hls';
+        const isVerifiedOfficial = Boolean(
+          item.user?.verified &&
+            wantArtistNorm &&
+            (itemUserNorm.includes(wantArtistNorm) ||
+              itemPubNorm.includes(wantArtistNorm) ||
+              (itemUserRaw && artistNamesMatch(itemUserRaw, primaryArtist))),
+        );
+        if (isVerifiedOfficial) score += 25;
         scored.push({
           score,
           trackId: `sc_${isHls ? 'hls_' : 'prog_'}${item.id || 'tr'}`,
           transcodingUrl: chosen.url,
           isHls,
+          isVerifiedOfficial,
         });
       }
 
       scored.sort((a, b) => b.score - a.score);
       return expectedDurationSec && expectedDurationSec > 60
-        ? scored.filter((s) => s.score >= 42)
+        ? scored.filter((s) => s.score >= 52)
         : scored;
     };
 
@@ -2998,6 +3209,7 @@ async function resolveSoundCloudCandidatesNative(
               qualityScore: isHls ? 16 : 14,
               ext: isHls ? 'm4a' : 'mp3',
               mimeType: isHls ? 'audio/mp4' : 'audio/mpeg',
+              isVerifiedOfficial: cand.isVerifiedOfficial,
             };
           }),
         );
@@ -3074,7 +3286,7 @@ async function resolveAudiusCandidatesNative(
           orig_filename?: string;
           tags?: string;
           genre?: string;
-          user?: { name?: string; handle?: string };
+          user?: { name?: string; handle?: string; is_verified?: boolean };
         }>;
       }>(
         `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=15`,
@@ -3088,6 +3300,7 @@ async function resolveAudiusCandidatesNative(
         score: number;
         isDownloadable: boolean;
         origExt: string;
+        isVerifiedOfficial: boolean;
       }> = [];
       for (const item of json.data) {
         const durSec = Number(item.duration || 0);
@@ -3095,13 +3308,18 @@ async function resolveAudiusCandidatesNative(
           continue;
         }
         if (hasUnwantedNativeFullVariant(title, item.title)) continue;
-        if (item.user?.name && hasUnwantedNativeScVariant(title, item.user.name)) {
+        if (
+          item.user?.name &&
+          (hasUnwantedNativeScVariant(title, item.user.name) ||
+            hasSuspiciousUploaderName(primaryArtist, item.user.name))
+        ) {
           continue;
         }
         if (item.tags && hasUnwantedNativeTagVariant(title, item.tags)) continue;
         if (item.orig_filename && NATIVE_MIDI_SYNTH_RE.test(item.orig_filename) && !NATIVE_MIDI_SYNTH_RE.test(title)) {
           continue;
         }
+        if (item.orig_filename && NATIVE_LOW_QUALITY_RE.test(item.orig_filename)) continue;
         const stripped = stripEditorialBracketsNative(item.title) || item.title;
         const titleMatch = isStrictNativeTrackTitleMatch(
           cleanTitle,
@@ -3125,10 +3343,16 @@ async function resolveAudiusCandidatesNative(
           if (diff > 12) continue;
         }
 
+        const isVerifiedOfficial = Boolean(
+          item.user?.is_verified &&
+            wantArtistNorm &&
+            (normUser.includes(wantArtistNorm) || (rawUser && artistNamesMatch(rawUser, primaryArtist))),
+        );
         let score = titleMatch.exact ? 32 : 18;
+        if (isVerifiedOfficial) score += 26;
         if (normUser && wantArtistNorm && normUser === wantArtistNorm) score += 26;
         else if (normUser && wantArtistNorm && normUser.includes(wantArtistNorm)) score += 14;
-        if (/\b(official|audio|original)\b/i.test(item.title)) score += 8;
+        if (isVerifiedOfficial && /\b(official|audio|original)\b/i.test(item.title)) score += 8;
         if (expectedDurationSec && expectedDurationSec > 60) {
           const diff = Math.abs(durSec - expectedDurationSec);
           score += Math.max(0, 20 - diff);
@@ -3139,6 +3363,7 @@ async function resolveAudiusCandidatesNative(
           score,
           isDownloadable: Boolean(item.is_downloadable),
           origExt,
+          isVerifiedOfficial,
         });
       }
 
@@ -3157,6 +3382,7 @@ async function resolveAudiusCandidatesNative(
             qualityScore: fmt === 'flac' || fmt === 'wav' ? 42 : 34,
             ext: fmt,
             mimeType: fmt === 'flac' ? 'audio/flac' : fmt === 'wav' ? 'audio/wav' : 'audio/mp4',
+            isVerifiedOfficial: cand.isVerifiedOfficial,
           });
         }
         out.push({
@@ -3169,6 +3395,7 @@ async function resolveAudiusCandidatesNative(
           qualityScore: 26,
           ext: 'mp3',
           mimeType: 'audio/mpeg',
+          isVerifiedOfficial: cand.isVerifiedOfficial,
         });
       }
 
@@ -4543,7 +4770,7 @@ export async function resolveNativeDirectAudioCandidates(
         contentCheckOk: true,
         racyCheckOk: true,
       }),
-      timeoutMs: 2400,
+      timeoutMs: 1800,
     });
     return extractCandidatesFromPlayerResponse(res, videoId, cfg.ua);
   };
@@ -4580,7 +4807,7 @@ export async function resolveNativeDirectAudioCandidates(
       const { visitorData, apiKey } = await Promise.race([
         visitorCtxPromise,
         new Promise<{ visitorData: string; apiKey: string }>((resolve) =>
-          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 1200),
+          setTimeout(() => resolve({ visitorData: '', apiKey: '' }), 350),
         ),
       ]);
       const primaryResults = await Promise.all(
