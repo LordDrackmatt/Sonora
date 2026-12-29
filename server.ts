@@ -3899,6 +3899,7 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         'Accept-Language': 'es-ES,es;q=0.9',
+        Referer: 'https://www.google.com/',
       },
       signal: AbortSignal.timeout(2400),
     });
@@ -3932,8 +3933,9 @@ async function isYouTubeEmbedPlayable(videoId: string): Promise<boolean> {
         const eprRaw = cfg.PLAYER_VARS?.embedded_player_response;
         if (eprRaw) {
           const epr = JSON.parse(eprRaw) as {
-            previewPlayabilityStatus?: { status?: string };
+            previewPlayabilityStatus?: { status?: string; playableInEmbed?: boolean };
           };
+          if (epr.previewPlayabilityStatus?.playableInEmbed === false) return false;
           const status = epr.previewPlayabilityStatus?.status;
           if (status) return status === 'OK';
         }
@@ -4046,6 +4048,15 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const wantAltAudio = /\b(karaoke|instrumental|cover|tributo|tribute|piano)\b/i.test(normWantRaw);
   const targetTitleNorm = normalizeMatchKey(cleanTitle);
   const targetTitleMoveNorm = normalizeMatchKey(normalizeMovementText(cleanTitle));
+  const baseTitleNoParens = cleanTitle
+    .replace(/\s*\([^)]{2,60}\)\s*/g, ' ')
+    .replace(/\s*\[[^\]]{2,60}\]\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const targetBaseTitleNoParensNorm =
+    baseTitleNoParens.length >= 4 && normalizeMatchKey(baseTitleNoParens) !== targetTitleNorm
+      ? normalizeMatchKey(baseTitleNoParens)
+      : '';
   const targetArtistNorm = normalizeMatchKey(primaryArtist);
 
   const LIVE_TITLE_RE =
@@ -4057,7 +4068,11 @@ app.get('/api/catalog/full-track', async (req, res) => {
     ? /\b(karaoke|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|reddit)\b/i
     : /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
   const COMPILATION_ALBUM_RE =
-    /\b(greatest\s+hits|best\s+of|anthology|essential|ultimate\s+collection|soundtrack|bso|ost|decades\s+of|hits\s+of)\b/i;
+    /\b(greatest\s+hits|best\s+of|anthology|antologia|essential|esencial|ultimate\s+collection|complete\s+collection|platinum\s+collection|gold\s+collection|coleccion|grandes\s+exitos|grandes\s+canciones|exitos\s+y\s+fracasos|lo\s+mejor(?:\s+de)?|recopilatorio|imprescindibles|resumen|basicos|discografia|box\s+set|serie\s+oro|decades\s+of|hits\s+of|episodio\s+(?:1|2|i|ii)[ºª°]?|rarezas|rarities|b-?sides|deep\s+cuts|soundtrack|bso|ost|clasicos|anniversarivm|fitografia|jauria\s+de\s+perros\s+verdes|coces\s+al\s+aire|ni\s+presunto\s+ni\s+confeso)\b/i;
+  const REISSUE_OR_REMASTER_RE =
+    /\b(remaster(?:ed|izado|izada|ing)?|reeditado|reeditada|reedicion|reissue|re-?recorded|regrabado|regrabada|regrabacion|nueva\s+mezcla|new\s+mix|nueva\s+version|version\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:remaster|mix|remix|version|edition|reedicion)|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special\s+edition|edicion\s+especial|anniversary(?:\s+edition)?|aniversario|collector'?s(?:\s+edition)?|legacy\s+edition|super\s+deluxe|bonus\s+tracks?)\b/i;
+  const wantCompilation = COMPILATION_ALBUM_RE.test(normWantRaw);
+  const wantReissue = REISSUE_OR_REMASTER_RE.test(normWantRaw);
 
   const matchesEnsembleTokens = (candNorm: string, wantNorm: string): boolean => {
     const stop = new Set(['the', 'and', 'for', 'with', 'from', 'music', 'school', 'of', 'in', 'at']);
@@ -4140,10 +4155,12 @@ app.get('/api/catalog/full-track', async (req, res) => {
     durationSec?: number;
     isMusicShelf: boolean;
     isLive: boolean;
+    isCompilation: boolean;
+    isReissue: boolean;
     score: number;
   }
 
-  const scoreCandidate = (cand: Omit<CandidateVideo, 'score' | 'isLive'>): number => {
+  const scoreCandidate = (cand: Omit<CandidateVideo, 'score' | 'isLive' | 'isCompilation' | 'isReissue'>): number => {
     let score = cand.isMusicShelf ? 30 : 10;
     const rawCandTitle = cand.title || '';
     const rawCandAlbum = cand.album || '';
@@ -4197,6 +4214,11 @@ app.get('/api/catalog/full-track', async (req, res) => {
       ).matched
     ) {
       score += 42;
+    } else if (
+      targetBaseTitleNoParensNorm &&
+      allArtists.some((a) => isStrictServerTrackTitleMatch(baseTitleNoParens, rawCandTitle, a).matched)
+    ) {
+      score += 36;
     } else {
       score -= 180;
     }
@@ -4219,19 +4241,28 @@ app.get('/api/catalog/full-track', async (req, res) => {
       }
     }
 
+    const candIsCompilation =
+      COMPILATION_ALBUM_RE.test(normCandAlbum) || COMPILATION_ALBUM_RE.test(normCandFull);
+    const candIsReissue =
+      REISSUE_OR_REMASTER_RE.test(normCandAlbum) || REISSUE_OR_REMASTER_RE.test(normCandFull);
+
     if (targetAlbumNorm && candAlbumNorm) {
-      if (
-        candAlbumNorm === targetAlbumNorm ||
-        candAlbumNorm.includes(targetAlbumNorm) ||
-        targetAlbumNorm.includes(candAlbumNorm)
-      ) {
-        score += 60;
-      } else if (
-        COMPILATION_ALBUM_RE.test(normCandAlbum) &&
-        !COMPILATION_ALBUM_RE.test(normalizeClassificationText(cleanAlbum))
-      ) {
-        score -= 60;
+      const exactAlbumMatch = candAlbumNorm === targetAlbumNorm;
+      const partialAlbumMatch =
+        !exactAlbumMatch &&
+        (candAlbumNorm.includes(targetAlbumNorm) || targetAlbumNorm.includes(candAlbumNorm));
+      if (exactAlbumMatch) {
+        score += candIsReissue && !wantReissue ? 30 : 95;
+      } else if (partialAlbumMatch) {
+        score += candIsReissue && !wantReissue ? 20 : 75;
+      } else if (candIsCompilation && !wantCompilation) {
+        score -= 130;
       }
+    } else if (candIsCompilation && !wantCompilation) {
+      score -= 75;
+    }
+    if (candIsReissue && !wantReissue) {
+      score -= 45;
     }
 
     if (cand.durationSec) {
@@ -4313,7 +4344,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
         ytmJson.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content
           ?.sectionListRenderer?.contents ?? [];
       const shelfItems = sections.flatMap((s) => s.musicShelfRenderer?.contents ?? []);
-      for (const item of shelfItems.slice(0, 8)) {
+      for (const item of shelfItems.slice(0, 12)) {
         const r = item.musicResponsiveListItemRenderer;
         const vid = r?.playlistItemData?.videoId;
         if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid)) continue;
@@ -4336,23 +4367,39 @@ app.get('/api/catalog/full-track', async (req, res) => {
             ? metaParts[1]
             : '';
         const durationSec = parseDurationTextToSec(durText);
+        const ntCand = normalizeClassificationText(title);
+        const naCand = normalizeClassificationText(albumPart);
         const base = { videoId: vid, title, channel, album: albumPart, durationSec, isMusicShelf: true };
         candidatesById.set(vid, {
           ...base,
           isLive: isLiveVideoCandidate(title, channel, albumPart, { isMusicShelf: true, durationSec }),
+          isCompilation: COMPILATION_ALBUM_RE.test(naCand) || COMPILATION_ALBUM_RE.test(ntCand),
+          isReissue: REISSUE_OR_REMASTER_RE.test(naCand) || REISSUE_OR_REMASTER_RE.test(ntCand),
           score: scoreCandidate(base),
         });
       }
     };
 
-    // 1. Primary: YouTube Music Songs search (with album fallback + ensemble/secondary artist fallback)
+    const hasCleanOriginalCandidate = () =>
+      Array.from(candidatesById.values()).some(
+        (c) =>
+          c.score >= 55 &&
+          (!c.isLive || wantLive) &&
+          (wantCompilation || !c.isCompilation) &&
+          (wantReissue || !c.isReissue),
+      );
+
+    // 1. Primary: YouTube Music Songs search (with album fallback + original-album fallback + ensemble/secondary artist fallback)
     let hadAlbumFallback = false;
     try {
       await runYtmQuery(searchQuery);
       const midScore = Array.from(candidatesById.values()).reduce((max, c) => Math.max(max, c.score), -999);
-      if ((candidatesById.size === 0 || midScore < 55) && cleanAlbum) {
+      if ((candidatesById.size === 0 || midScore < 55 || !hasCleanOriginalCandidate()) && cleanAlbum) {
         hadAlbumFallback = true;
         await runYtmQuery(baseQuery);
+      }
+      if (!hasCleanOriginalCandidate() && !wantCompilation) {
+        await runYtmQuery(`${baseQuery} original`);
       }
       const afterBaseScore = Array.from(candidatesById.values()).reduce((max, c) => Math.max(max, c.score), -999);
       if (afterBaseScore < 55 && allArtists.length > 1) {
@@ -4372,12 +4419,10 @@ app.get('/api/catalog/full-track', async (req, res) => {
       -999,
     );
 
-    // 2. Fallback: standard YouTube search if YTM found nothing strong
-    if (candidatesById.size === 0 || bestYtmScore < 55) {
-      const effectiveQuery = hadAlbumFallback ? baseQuery : searchQuery;
+    const runYtHtmlSearch = async (queryStr: string) => {
       try {
         const ytHtml = await fetch(
-          `https://www.youtube.com/results?search_query=${encodeURIComponent(`${effectiveQuery} audio`)}`,
+          `https://www.youtube.com/results?search_query=${encodeURIComponent(queryStr)}`,
           {
             headers: {
               'User-Agent':
@@ -4414,7 +4459,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
           const items =
             parsed.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
               ?.contents?.[0]?.itemSectionRenderer?.contents ?? [];
-          for (const entry of items.slice(0, 8)) {
+          for (const entry of items.slice(0, 12)) {
             const v = entry.videoRenderer;
             const vid = v?.videoId;
             if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || candidatesById.has(vid)) continue;
@@ -4424,10 +4469,13 @@ app.get('/api/catalog/full-track', async (req, res) => {
             if (durationSec && durationSec > 900 && (!expectedDuration || expectedDuration < 600)) {
               continue; // skip full albums / 1-hour compilations
             }
+            const ntCand = normalizeClassificationText(title);
             const base = { videoId: vid, title, channel, durationSec, isMusicShelf: false };
             candidatesById.set(vid, {
               ...base,
               isLive: isLiveVideoCandidate(title, channel),
+              isCompilation: COMPILATION_ALBUM_RE.test(ntCand),
+              isReissue: REISSUE_OR_REMASTER_RE.test(ntCand),
               score: scoreCandidate(base),
             });
           }
@@ -4435,14 +4483,55 @@ app.get('/api/catalog/full-track', async (req, res) => {
       } catch {
         // Ignore fallback failure
       }
+    };
+
+    // 2. Fallback: standard YouTube search if YTM found nothing strong
+    let ranHtmlFallback = false;
+    if (candidatesById.size === 0 || bestYtmScore < 55) {
+      ranHtmlFallback = true;
+      const effectiveQuery = hadAlbumFallback ? baseQuery : searchQuery;
+      await runYtHtmlSearch(`${effectiveQuery} audio`);
     }
 
-    const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 30);
-    const candidatePool = !wantLive ? allPassing.filter((c) => !c.isLive) : allPassing;
-    const sorted = candidatePool.sort((a, b) => b.score - a.score).slice(0, 4);
+    const pickSorted = () => {
+      const allPassing = Array.from(candidatesById.values()).filter((c) => c.score >= 30);
+      const candidatePool = !wantLive ? allPassing.filter((c) => !c.isLive) : allPassing;
+      return candidatePool.sort((a, b) => b.score - a.score);
+    };
 
-    const playableFlags = await Promise.all(sorted.map((c) => isYouTubeEmbedPlayable(c.videoId)));
-    const playable = sorted.filter((_, idx) => playableFlags[idx]);
+    const checkedPlayable = new Map<string, boolean>();
+    const probePlayable = async (list: CandidateVideo[]): Promise<CandidateVideo[]> => {
+      const toCheck = list.filter((c) => !checkedPlayable.has(c.videoId)).slice(0, 6);
+      if (toCheck.length > 0) {
+        const flags = await Promise.all(toCheck.map((c) => isYouTubeEmbedPlayable(c.videoId)));
+        toCheck.forEach((c, idx) => checkedPlayable.set(c.videoId, flags[idx]));
+      }
+      return list.filter((c) => checkedPlayable.get(c.videoId) === true);
+    };
+
+    let sorted = pickSorted();
+    let playable = await probePlayable(sorted.slice(0, 6));
+
+    // 3. Fallback when top candidates are all age-gated / embed-disabled:
+    //    search without parenthetical subtitle (if any) and/or via standard YouTube search
+    if (playable.length === 0) {
+      const fallbackQ = targetBaseTitleNoParensNorm
+        ? (primaryArtist ? `${primaryArtist} ${baseTitleNoParens}` : baseTitleNoParens)
+        : baseQuery;
+      if (targetBaseTitleNoParensNorm) {
+        try {
+          await runYtmQuery(fallbackQ);
+        } catch {
+          // Ignore
+        }
+      }
+      if (!ranHtmlFallback || targetBaseTitleNoParensNorm) {
+        await runYtHtmlSearch(`${fallbackQ} audio`);
+      }
+      sorted = pickSorted();
+      playable = await probePlayable(sorted.slice(0, 8));
+    }
+
     const finalList = playable.length > 0 ? playable : sorted.slice(0, 2);
 
     const payload = {
