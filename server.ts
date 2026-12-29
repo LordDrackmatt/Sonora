@@ -3675,7 +3675,7 @@ function cleanLyricsTrackTitle(title: string): string {
   return stripEditionTags(title)
     .replace(/^\s*(?:\.{2,}|…+)\s*/, '')
     .replace(/\((?:[^)]*(?:live|directo|en\s+directo|en\s+vivo|ao\s+vivo|feat\.?|ft\.?|version|versi[oó]n|acoustic|ac[uú]stico|radio\s+edit)[^)]*)\)/gi, '')
-    .replace(/\[(?:[^\]]*(?:live|directo|en\s+vivo|feat\.?|ft\.?)[^\]]*)\]/gi, '')
+    .replace(/\[(?:[^\]]*(?:live|directo|en\s+vivo|feat\.?|ft\.?|version|versi[oó]n|remaster(?:ed|izado|izada)?|acoustic|ac[uú]stico|radio\s+edit)[^\]]*)\]/gi, '')
     .replace(/\s*[-–—]\s*(?:(?:19|20)\d{2}\s+)?(?:live|en\s+directo|directo|en\s+vivo|remaster(?:ed)?|single|acoustic|radio\s+edit|album\s+version|original\s+mix).*$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -4072,7 +4072,9 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const REISSUE_OR_REMASTER_RE =
     /\b(remaster(?:ed|izado|izada|ing)?|reeditado|reeditada|reedicion|reissue|re-?recorded|regrabado|regrabada|regrabacion|nueva\s+mezcla|new\s+mix|nueva\s+version|version\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:remaster|mix|remix|version|edition|reedicion)|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special\s+edition|edicion\s+especial|anniversary(?:\s+edition)?|aniversario|collector'?s(?:\s+edition)?|legacy\s+edition|super\s+deluxe|bonus\s+tracks?)\b/i;
   const wantCompilation = COMPILATION_ALBUM_RE.test(normWantRaw);
-  const wantReissue = REISSUE_OR_REMASTER_RE.test(normWantRaw);
+  // Never disable the reissue/2004 penalty just because Deezer/Spotify baked "(Versión 2004)"
+  // into the track title of an original album (e.g. Extremoduro - Dónde Están Mis Amigos).
+  const wantReissue = false;
 
   const matchesEnsembleTokens = (candNorm: string, wantNorm: string): boolean => {
     const stop = new Set(['the', 'and', 'for', 'with', 'from', 'music', 'school', 'of', 'in', 'at']);
