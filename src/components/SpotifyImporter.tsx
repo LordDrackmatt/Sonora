@@ -284,6 +284,7 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
 
   const handleCsvFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = async () => {
@@ -293,17 +294,38 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
         try {
           const parsedJson = JSON.parse(raw) as unknown;
           const artists = new Set<string>();
-          if (parsedJson && typeof parsedJson === 'object') {
+          if (Array.isArray(parsedJson)) {
+            for (const item of parsedJson) {
+              const name =
+                typeof item === 'string'
+                  ? item
+                  : (item as { name?: string; artist?: string; artistName?: string } | null)?.name ??
+                    (item as { name?: string; artist?: string; artistName?: string } | null)?.artistName ??
+                    (item as { name?: string; artist?: string; artistName?: string } | null)?.artist;
+              if (name && name.trim().length > 1 && !name.startsWith('spotify:')) {
+                artists.add(name.trim());
+              }
+            }
+          } else if (parsedJson && typeof parsedJson === 'object') {
             const obj = parsedJson as {
               artists?: Array<{ name?: string } | string>;
               artist?: Array<{ name?: string } | string>;
-              followedArtists?: string[];
-              following?: string[];
+              followedArtists?: Array<{ name?: string } | string>;
+              following?: Array<{ name?: string } | string>;
+              userIsFollowing?: Array<{ name?: string } | string>;
             };
-            const list = obj.artists ?? obj.artist ?? obj.followedArtists ?? obj.following ?? [];
+            const list =
+              obj.userIsFollowing ??
+              obj.artists ??
+              obj.artist ??
+              obj.followedArtists ??
+              obj.following ??
+              [];
             for (const item of Array.isArray(list) ? list : []) {
               const name = typeof item === 'string' ? item : item?.name;
-              if (name && name.trim().length > 1) artists.add(name.trim());
+              if (name && name.trim().length > 1 && !name.startsWith('spotify:')) {
+                artists.add(name.trim());
+              }
             }
           }
           if (artists.size > 0) {
@@ -318,6 +340,10 @@ export function SpotifyImporter({ onImportComplete }: SpotifyImporterProps) {
             setStatusMessage(`Se añadieron ${arr.length} artistas seguidos desde ${file.name}.`);
             return;
           }
+          setErrorMessage(
+            `No se encontraron artistas en ${file.name}. Asegúrate de subir Follow.json o YourLibrary.json de Spotify.`,
+          );
+          return;
         } catch {
           // Fall through to text/CSV area
         }
