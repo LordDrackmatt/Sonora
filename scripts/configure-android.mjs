@@ -19,7 +19,6 @@ if (fs.existsSync(manifestPath)) {
     'android.permission.FOREGROUND_SERVICE',
     'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
     'android.permission.POST_NOTIFICATIONS',
-    'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   ];
   for (const perm of permissions) {
     if (!manifest.includes(perm)) {
@@ -29,6 +28,11 @@ if (fs.existsSync(manifestPath)) {
       );
     }
   }
+  // Remove REQUEST_IGNORE_BATTERY_OPTIMIZATIONS if present (avoids Play Protect warnings and respects app close)
+  manifest = manifest.replace(
+    /\s*<uses-permission android:name="android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"\s*\/>\s*/g,
+    '\n',
+  );
 
   if (!manifest.includes('android:usesCleartextTraffic')) {
     manifest = manifest.replace(
@@ -44,14 +48,19 @@ if (fs.existsSync(manifestPath)) {
             android:name=".SonoraMediaService"
             android:enabled="true"
             android:exported="false"
-            android:stopWithTask="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="mediaPlayback" />
     </application>`,
+    );
+  } else if (manifest.includes('android:stopWithTask="false"')) {
+    manifest = manifest.replace(
+      'android:stopWithTask="false"',
+      'android:stopWithTask="true"',
     );
   } else if (!manifest.includes('android:stopWithTask')) {
     manifest = manifest.replace(
       'android:name=".SonoraMediaService"',
-      'android:name=".SonoraMediaService"\n            android:stopWithTask="false"',
+      'android:name=".SonoraMediaService"\n            android:stopWithTask="true"',
     );
   }
 
@@ -160,7 +169,7 @@ if (fs.existsSync(appBuildGradlePath)) {
   if (fs.existsSync(keystoreSrc)) {
     const keystoreDest = path.join(androidRoot, 'app', 'sonora-debug.keystore');
     fs.copyFileSync(keystoreSrc, keystoreDest);
-    if (!gradle.includes('sonora-debug.keystore')) {
+    if (!gradle.includes('signingConfigs {')) {
       gradle = gradle.replace(
         'buildTypes {',
         `signingConfigs {
@@ -170,15 +179,40 @@ if (fs.existsSync(appBuildGradlePath)) {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
             storeType 'PKCS12'
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
+        }
+        release {
+            storeFile file('sonora-debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+            storeType 'PKCS12'
+            enableV1Signing true
+            enableV2Signing true
+            enableV3Signing true
         }
     }
     buildTypes {`,
       );
     }
+    if (!gradle.includes('signingConfig signingConfigs.release')) {
+      gradle = gradle.replace(
+        /buildTypes\s*\{\s*release\s*\{/,
+        `buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            debuggable false
+            jniDebuggable false
+            shrinkResources false
+            crunchPngs false`,
+      );
+    }
   }
 
   fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
-  console.log(`Configured build.gradle (Media3 ExoPlayer, versionCode=${versionCode}, consistent signing keystore)`);
+  console.log(`Configured build.gradle (Media3 ExoPlayer, versionCode=${versionCode}, V1+V2+V3 signed release APK)`);
 }
 
 // 5. Add SonoraMediaService.java (Media3 ExoPlayer + AudioFocus + MediaSession + next-track queue) & MainActivity.java
@@ -693,10 +727,8 @@ public class SonoraMediaService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (activePlaying) {
-            acquireLocks();
-            promoteForeground(true);
-        }
+        // User closed / swiped Sonora away from Recents: stop audio, remove notification, release locks & stop service
+        shutdownAndStopSelf(true);
         super.onTaskRemoved(rootIntent);
     }
 
@@ -704,11 +736,11 @@ public class SonoraMediaService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
             if (!activePlaying) {
-                stopSelf();
+                shutdownAndStopSelf(true);
                 return START_NOT_STICKY;
             }
             promoteForeground(true);
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
         String action = intent.getAction();
         if (action == null) action = ACTION_UPDATE;
@@ -781,7 +813,7 @@ public class SonoraMediaService extends Service {
                 break;
             }
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     public void preparePlayingInternal(String title, String artist) {
@@ -1306,7 +1338,7 @@ public class SonoraMediaService extends Service {
 
             @Override
             public void onStop() {
-                pauseMediaPlayerInternal(true);
+                shutdownAndStopSelf(true);
             }
 
             @Override
@@ -1356,9 +1388,7 @@ public class SonoraMediaService extends Service {
         }
     }
 
-    @Override
-    public void onDestroy() {
-        activeInstance = null;
+    private void shutdownAndStopSelf(boolean callStopSelf) {
         activePlaying = false;
         nativePlayerActive = false;
         nativePrepared = false;
@@ -1373,11 +1403,30 @@ public class SonoraMediaService extends Service {
             mediaSession = null;
         }
         releaseLocks();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        } else {
-            stopForeground(true);
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.cancel(NOTIFICATION_ID);
+            }
+        } catch (Exception ignored) {
         }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+        if (callStopSelf) {
+            stopSelf();
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        activeInstance = null;
+        shutdownAndStopSelf(false);
         super.onDestroy();
     }
 
@@ -1934,16 +1983,12 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
 
 import android.Manifest;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.media.AudioManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.PowerManager;
-import android.provider.Settings;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -1991,7 +2036,6 @@ public class MainActivity extends BridgeActivity {
             webView.setBackgroundColor(Color.BLACK);
             webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
             webView.postDelayed(this::ensureNotificationPermission, 450);
-            webView.postDelayed(this::ensureBatteryOptimizationExemption, 2200);
         }
     }
 
@@ -2019,6 +2063,26 @@ public class MainActivity extends BridgeActivity {
     public void onStop() {
         super.onStop();
         keepAudioAliveIfPlaying();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (isFinishing() && !isChangingConfigurations()) {
+            SonoraMediaService.setPlayingFlag(false);
+            try {
+                stopService(new Intent(this, SonoraMediaService.class));
+            } catch (Exception ignored) {
+            }
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                try {
+                    WebView webView = this.bridge.getWebView();
+                    webView.onPause();
+                    webView.pauseTimers();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        super.onDestroy();
     }
 
     private void applyBlackSystemBars() {
@@ -2082,22 +2146,6 @@ public class MainActivity extends BridgeActivity {
                 new String[] { Manifest.permission.POST_NOTIFICATIONS },
                 901
             );
-        }
-    }
-
-    private void ensureBatteryOptimizationExemption() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
-        try {
-            SharedPreferences prefs = getSharedPreferences("sonora_prefs", MODE_PRIVATE);
-            if (prefs.getBoolean("battery_opt_prompted", false)) return;
-            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                prefs.edit().putBoolean("battery_opt_prompted", true).apply();
-                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                intent.setData(Uri.parse("package:" + getPackageName()));
-                startActivity(intent);
-            }
-        } catch (Exception ignored) {
         }
     }
 }
