@@ -118,6 +118,7 @@ interface YTGlobal {
     options: {
       height?: string | number;
       width?: string | number;
+      host?: string;
       videoId?: string;
       playerVars?: Record<string, string | number>;
       events?: {
@@ -223,7 +224,9 @@ class SonoraAudioEngine {
   private nativeFailedSourceErrors = new Map<string, string>();
   private nativeYtIframeFallbackGen = -1;
   private ytDirectBlockedUntilMs = 0;
+  private ytDirectConsecutive403 = 0;
   private lastYtErrorCode: number | null = null;
+  private lastYtInitError: string | null = null;
   private nativePendingFallbackError: {
     gen: number;
     track: Track;
@@ -596,19 +599,25 @@ class SonoraAudioEngine {
       this.nativeTriedUrls.add(this.nativeFallbackUrl);
     }
 
-    // Circuit breaker: on the first YouTube googlevideo.com HTTP 403, skip all remaining
-    // direct YouTube URLs immediately (saves 6-9s per song) and prewarm YouTube IFrame Player.
+    // Circuit breaker: only trip after 2 consecutive YouTube googlevideo.com HTTP 403s
+    // (so a single VISIONOS 403 still tries ANDROID_VR / ANDROID / alternate IDs first!),
+    // and use a 3-minute cooldown (never 15 minutes).
     const isYt403 =
       failedSrcLabel === 'youtube' &&
       Boolean(exoErrMsg && /\b403\b|BAD_HTTP_STATUS/i.test(exoErrMsg));
     if (isYt403 && this.isAndroidNative()) {
-      this.ytDirectBlockedUntilMs = Date.now() + 15 * 60 * 1000;
+      this.ytDirectConsecutive403 += 1;
       void this.ensureYouTubePlayer();
+      if (this.ytDirectConsecutive403 >= 2) {
+        this.ytDirectBlockedUntilMs = Date.now() + 3 * 60 * 1000;
+      }
     }
 
     // Retry next ExoPlayer direct-audio candidate before falling back to WebView
     const skipYtDirect =
-      isYt403 || (this.isAndroidNative() && this.ytDirectBlockedUntilMs > Date.now());
+      this.isAndroidNative() &&
+      this.ytDirectConsecutive403 >= 2 &&
+      this.ytDirectBlockedUntilMs > Date.now();
     let nextCandidateIdx = this.nativeCandidateIndex + 1;
     while (nextCandidateIdx < this.nativeCandidates.length) {
       const cand = this.nativeCandidates[nextCandidateIdx];
@@ -858,6 +867,10 @@ class SonoraAudioEngine {
       // Save proven-working open-archive URL permanently once audio actually advances
       if (this.positionSec >= 1.5 && this.nativeTrack && this.nativeTrack.source !== 'catalog' && this.nativeTrack.source !== 'radio' && this.nativeTrack.source !== 'podcast') {
         const activeCand = this.nativeCandidates[this.nativeCandidateIndex];
+        if (activeCand?.source === 'youtube') {
+          this.ytDirectConsecutive403 = 0;
+          this.ytDirectBlockedUntilMs = 0;
+        }
         if (activeCand?.url && activeCand.source && activeCand.source !== 'youtube') {
           const cacheKey = this.getFullTrackCacheKey(this.nativeTrack);
           if (!this.savedDirectUrlKeys.has(`${cacheKey}::${activeCand.url}`)) {
@@ -1771,26 +1784,30 @@ class SonoraAudioEngine {
     if (this.ytPlayer) return Promise.resolve(this.ytPlayer);
     if (this.ytReadyPromise) return this.ytReadyPromise;
 
+    this.lastYtInitError = null;
     this.ytReadyPromise = new Promise<YTPlayerInstance | null>((resolve) => {
       let settled = false;
-      const finish = (player: YTPlayerInstance | null) => {
+      const finish = (player: YTPlayerInstance | null, errReason?: string) => {
         if (settled) return;
         settled = true;
+        if (!player && errReason) {
+          this.lastYtInitError = errReason;
+        }
         resolve(player);
       };
 
       const timeout = window.setTimeout(() => {
-        const staleIframe = document.getElementById('sonora-yt-iframe');
-        if (staleIframe && !this.ytPlayer) {
-          staleIframe.remove();
+        const host = document.getElementById('sonora-yt-host');
+        if (host && !this.ytPlayer) {
+          host.replaceChildren();
         }
-        finish(null);
+        finish(null, 'ready_timeout_9s');
       }, 9000);
 
       const mountPlayer = () => {
         if (!window.YT?.Player) {
           window.clearTimeout(timeout);
-          finish(null);
+          finish(null, 'api_missing_yt');
           return;
         }
         let host = document.getElementById('sonora-yt-host');
@@ -1808,48 +1825,59 @@ class SonoraAudioEngine {
           document.body.appendChild(host);
         }
 
-        let iframe = document.getElementById('sonora-yt-iframe') as HTMLIFrameElement | null;
-        if (!iframe) {
-          iframe = document.createElement('iframe');
-          iframe.id = 'sonora-yt-iframe';
-          iframe.width = '240';
-          iframe.height = '135';
-          iframe.style.border = '0';
-          iframe.style.width = '240px';
-          iframe.style.height = '135px';
-          iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
-          iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-          iframe.referrerPolicy = 'strict-origin-when-cross-origin';
-          const origin = window.location.origin;
-          iframe.src = `https://www.youtube.com/embed/?enablejsapi=1&autoplay=1&controls=0&disablekb=1&fs=0&modestbranding=1&playsinline=1&rel=0&origin=${encodeURIComponent(origin)}`;
-          host.replaceChildren(iframe);
+        const mountEl = document.createElement('div');
+        mountEl.id = 'sonora-yt-mount';
+        host.replaceChildren(mountEl);
+
+        const origin = window.location.origin;
+        try {
+          new window.YT.Player(mountEl, {
+            width: 240,
+            height: 135,
+            host: 'https://www.youtube.com',
+            playerVars: {
+              autoplay: 1,
+              controls: 0,
+              disablekb: 1,
+              fs: 0,
+              modestbranding: 1,
+              playsinline: 1,
+              rel: 0,
+              enablejsapi: 1,
+              origin,
+              widget_referrer: origin,
+            },
+            events: {
+              onReady: (ev) => {
+                window.clearTimeout(timeout);
+                this.ytPlayer = ev.target;
+                this.lastYtInitError = null;
+                const readyIframe = host?.querySelector('iframe') as HTMLIFrameElement | null;
+                if (readyIframe) {
+                  readyIframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
+                  readyIframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                }
+                finish(ev.target);
+              },
+              onStateChange: (ev) => {
+                this.handleYtStateChange(ev.data, ev.target);
+              },
+              onError: (ev: { data?: number }) => {
+                this.lastYtErrorCode = typeof ev?.data === 'number' ? ev.data : null;
+                this.handleYtError();
+              },
+            },
+          });
+          const createdIframe = host.querySelector('iframe') as HTMLIFrameElement | null;
+          if (createdIframe) {
+            createdIframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
+            createdIframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+          }
+        } catch (err) {
+          window.clearTimeout(timeout);
+          host.replaceChildren();
+          finish(null, `init_exception: ${err instanceof Error ? err.message : String(err)}`);
         }
-
-        const genAtCreate = this.playGeneration;
-        void genAtCreate;
-
-        const player = new window.YT.Player(iframe, {
-          events: {
-            onReady: (ev) => {
-              window.clearTimeout(timeout);
-              this.ytPlayer = ev.target;
-              const readyIframe = document.getElementById('sonora-yt-iframe') as HTMLIFrameElement | null;
-              if (readyIframe) {
-                readyIframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
-                readyIframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-              }
-              finish(ev.target);
-            },
-            onStateChange: (ev) => {
-              this.handleYtStateChange(ev.data, ev.target);
-            },
-            onError: (ev: { data?: number }) => {
-              this.lastYtErrorCode = typeof ev?.data === 'number' ? ev.data : null;
-              this.handleYtError();
-            },
-          },
-        });
-        void player;
       };
 
       if (window.YT?.Player) {
@@ -1869,7 +1897,8 @@ class SonoraAudioEngine {
         script.async = true;
         script.onerror = () => {
           window.clearTimeout(timeout);
-          finish(null);
+          script.remove();
+          finish(null, 'api_script_error');
         };
         document.head.appendChild(script);
       }
@@ -1877,6 +1906,8 @@ class SonoraAudioEngine {
       if (!player) {
         this.ytReadyPromise = null;
         this.ytPlayer = null;
+        // Don't keep direct YouTube blocked if the IFrame fallback itself isn't usable here
+        this.ytDirectBlockedUntilMs = 0;
       }
       return player;
     });
@@ -3054,8 +3085,8 @@ class SonoraAudioEngine {
               ? 'La búsqueda en móvil tardó más de 10 segundos en responder. Pulsa Reintentar o comprueba la conexión.'
               : resolvedVideoIds.length > 0 && allFoundCandidates.length === 0
                 ? ytDirectBlocked
-                  ? 'YouTube directo bloqueado temporalmente (HTTP 403) y YouTube IFrame no pudo iniciarse en el móvil.'
-                  : 'Se encontró la canción en YouTube Music, pero no entregó audio reproducible (posible bloqueo regional o restricción de edad).'
+                  ? `YouTube directo bloqueado temporalmente (HTTP 403) y YouTube IFrame no pudo iniciarse en el móvil${this.lastYtInitError ? ` (${this.lastYtInitError})` : ''}.`
+                  : `Se encontró la canción en YouTube Music, pero no entregó audio reproducible${this.lastYtInitError ? ` (IFrame: ${this.lastYtInitError})` : ' (posible bloqueo regional o restricción de edad)'}.`
                 : 'Se buscaron YouTube Music, SoundCloud, Audius, Odysee, Internet Archive, Bandcamp, PeerTube, Funkwhale, Wikimedia y Dailymotion.',
             sourcesChecked: [
               'YouTube Music',
