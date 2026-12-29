@@ -222,6 +222,7 @@ class SonoraAudioEngine {
   private nativeFailedSources = new Map<string, number>();
   private nativeFailedSourceErrors = new Map<string, string>();
   private nativeYtIframeFallbackGen = -1;
+  private ytDirectBlockedUntilMs = 0;
   private lastYtErrorCode: number | null = null;
   private nativePendingFallbackError: {
     gen: number;
@@ -274,6 +275,10 @@ class SonoraAudioEngine {
     string,
     { ts: number; candidates: NativeAudioCandidate[]; videoIds: string[] }
   >();
+  private persistentDirectUrlsLoaded = false;
+  private persistentDirectCacheSaveTimer: number | null = null;
+  private savedDirectUrlKeys = new Set<string>();
+  private ytRefreshAttemptedGen = -1;
   private nativePrefetchSeq = 0;
   private queuedNextNativePayload: {
     trackId: string;
@@ -578,19 +583,47 @@ class SonoraAudioEngine {
       this.nativeFailedSourceErrors.clear();
     }
     const failedCand = this.nativeCandidates[this.nativeCandidateIndex];
+    const failedSrcLabel = failedCand?.url
+      ? failedCand.source || (failedCand.videoId?.startsWith('pt_hls_dm_') ? 'dailymotion' : 'youtube')
+      : '';
     if (failedCand?.url) {
       this.nativeTriedUrls.add(failedCand.url);
-      const srcLabel = failedCand.source || (failedCand.videoId?.startsWith('pt_hls_dm_') ? 'dailymotion' : 'youtube');
-      this.nativeFailedSources.set(srcLabel, (this.nativeFailedSources.get(srcLabel) || 0) + 1);
-      if (exoErrMsg && !this.nativeFailedSourceErrors.has(srcLabel)) {
-        this.nativeFailedSourceErrors.set(srcLabel, exoErrMsg);
+      this.nativeFailedSources.set(failedSrcLabel, (this.nativeFailedSources.get(failedSrcLabel) || 0) + 1);
+      if (exoErrMsg && !this.nativeFailedSourceErrors.has(failedSrcLabel)) {
+        this.nativeFailedSourceErrors.set(failedSrcLabel, exoErrMsg);
       }
     } else if (this.nativeFallbackUrl) {
       this.nativeTriedUrls.add(this.nativeFallbackUrl);
     }
 
+    // Circuit breaker: on the first YouTube googlevideo.com HTTP 403, skip all remaining
+    // direct YouTube URLs immediately (saves 6-9s per song) and prewarm YouTube IFrame Player.
+    const isYt403 =
+      failedSrcLabel === 'youtube' &&
+      Boolean(exoErrMsg && /\b403\b|BAD_HTTP_STATUS/i.test(exoErrMsg));
+    if (isYt403 && this.isAndroidNative()) {
+      this.ytDirectBlockedUntilMs = Date.now() + 15 * 60 * 1000;
+      void this.ensureYouTubePlayer();
+    }
+
     // Retry next ExoPlayer direct-audio candidate before falling back to WebView
-    const nextCandidateIdx = this.nativeCandidateIndex + 1;
+    const skipYtDirect =
+      isYt403 || (this.isAndroidNative() && this.ytDirectBlockedUntilMs > Date.now());
+    let nextCandidateIdx = this.nativeCandidateIndex + 1;
+    while (nextCandidateIdx < this.nativeCandidates.length) {
+      const cand = this.nativeCandidates[nextCandidateIdx];
+      const candSrc = cand?.source || (cand?.videoId?.startsWith('pt_hls_dm_') ? 'dailymotion' : 'youtube');
+      if (!cand?.url || this.nativeTriedUrls.has(cand.url)) {
+        nextCandidateIdx += 1;
+        continue;
+      }
+      if (skipYtDirect && candSrc === 'youtube') {
+        this.nativeTriedUrls.add(cand.url);
+        nextCandidateIdx += 1;
+        continue;
+      }
+      break;
+    }
     if (
       track &&
       this.playGeneration === gen &&
@@ -645,6 +678,7 @@ class SonoraAudioEngine {
       }
       const cacheKey = this.getFullTrackCacheKey(track);
       this.prefetchedNativeCandidates.delete(cacheKey);
+      this.removePersistentDirectUrl(cacheKey);
       void (async () => {
         if (
           this.nativeAltRetryGen !== gen &&
@@ -662,9 +696,10 @@ class SonoraAudioEngine {
             true,
             track.album,
           );
+          const ytDirectBlocked = this.ytDirectBlockedUntilMs > Date.now();
           const ytTriedCount = this.nativeFailedSources.get('youtube') || 0;
           const ytRetryPromise =
-            ytTriedCount === 0 && fallbackIds.length > 0
+            !ytDirectBlocked && ytTriedCount === 0 && fallbackIds.length > 0
               ? fetchFullTrackDirectAudioCandidates(
                   fallbackIds,
                   track.title,
@@ -820,6 +855,17 @@ class SonoraAudioEngine {
     }
     if (typeof st.positionSec === 'number' && st.positionSec >= 0) {
       this.positionSec = this.nativeTrack?.isLive ? 0 : st.positionSec;
+      // Save proven-working open-archive URL permanently once audio actually advances
+      if (this.positionSec >= 1.5 && this.nativeTrack && this.nativeTrack.source !== 'catalog' && this.nativeTrack.source !== 'radio' && this.nativeTrack.source !== 'podcast') {
+        const activeCand = this.nativeCandidates[this.nativeCandidateIndex];
+        if (activeCand?.url && activeCand.source && activeCand.source !== 'youtube') {
+          const cacheKey = this.getFullTrackCacheKey(this.nativeTrack);
+          if (!this.savedDirectUrlKeys.has(`${cacheKey}::${activeCand.url}`)) {
+            this.savedDirectUrlKeys.add(`${cacheKey}::${activeCand.url}`);
+            this.saveWorkingDirectCandidate(cacheKey, activeCand, this.nativeFallbackVideoIds);
+          }
+        }
+      }
     }
     this.onTimeUpdateCb?.(this.positionSec, this.durationSec);
   }
@@ -1499,23 +1545,114 @@ class SonoraAudioEngine {
     if (typeof window === 'undefined') return;
     try {
       const raw = window.localStorage.getItem('sonora_resolved_video_ids_v1');
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Record<string, { ids?: string[]; ts?: number }>;
-      const now = Date.now();
-      const maxAge = 7 * 24 * 60 * 60 * 1000;
-      for (const [k, entry] of Object.entries(parsed || {})) {
-        if (!entry || !Array.isArray(entry.ids) || entry.ids.length === 0) continue;
-        const ts = Number(entry.ts || 0);
-        if (ts > 0 && now - ts > maxAge) continue;
-        const valid = entry.ids.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id));
-        if (valid.length > 0) {
-          this.fullTrackCache.set(k, valid);
-          this.persistentTrackCacheMeta.set(k, ts || now);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, { ids?: string[]; ts?: number }>;
+        const now = Date.now();
+        for (const [k, entry] of Object.entries(parsed || {})) {
+          if (!entry || !Array.isArray(entry.ids) || entry.ids.length === 0) continue;
+          const valid = entry.ids.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id));
+          if (valid.length > 0) {
+            // No expiration: keep working links permanently until they actually fail
+            this.fullTrackCache.set(k, valid);
+            this.persistentTrackCacheMeta.set(k, Number(entry.ts || now));
+          }
         }
       }
     } catch {
       // Ignore malformed/unavailable storage
     }
+    this.ensurePersistentDirectUrlsLoaded();
+  }
+
+  private ensurePersistentDirectUrlsLoaded(): void {
+    if (this.persistentDirectUrlsLoaded) return;
+    this.persistentDirectUrlsLoaded = true;
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem('sonora_resolved_direct_urls_v1');
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { ts?: number; candidates?: NativeAudioCandidate[]; videoIds?: string[] }
+      >;
+      const now = Date.now();
+      for (const [k, entry] of Object.entries(parsed || {})) {
+        if (!entry || !Array.isArray(entry.candidates) || entry.candidates.length === 0) continue;
+        const validCands = entry.candidates.filter(
+          (c) => c && typeof c.url === 'string' && c.url.startsWith('https://') && c.source !== 'youtube',
+        );
+        if (validCands.length > 0) {
+          this.prefetchedNativeCandidates.set(k, {
+            ts: Number(entry.ts || now),
+            candidates: validCands,
+            videoIds: Array.isArray(entry.videoIds) ? entry.videoIds : [],
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed/unavailable storage
+    }
+  }
+
+  private saveWorkingDirectCandidate(
+    cacheKey: string,
+    cand: NativeAudioCandidate,
+    videoIds: string[],
+  ): void {
+    if (!cand?.url || cand.source === 'youtube') return;
+    const prev = this.prefetchedNativeCandidates.get(cacheKey);
+    const merged: NativeAudioCandidate[] = [cand];
+    const seen = new Set<string>([cand.url]);
+    if (prev?.candidates) {
+      for (const c of prev.candidates) {
+        if (c?.url && !seen.has(c.url) && c.source !== 'youtube') {
+          seen.add(c.url);
+          merged.push(c);
+        }
+      }
+    }
+    this.prefetchedNativeCandidates.set(cacheKey, {
+      ts: Date.now(),
+      candidates: merged.slice(0, 6),
+      videoIds: videoIds.length > 0 ? videoIds : (prev?.videoIds ?? []),
+    });
+    this.schedulePersistDirectUrls();
+  }
+
+  private removePersistentDirectUrl(cacheKey: string): void {
+    for (const k of Array.from(this.savedDirectUrlKeys)) {
+      if (k.startsWith(`${cacheKey}::`)) {
+        this.savedDirectUrlKeys.delete(k);
+      }
+    }
+    this.schedulePersistDirectUrls();
+  }
+
+  private schedulePersistDirectUrls(): void {
+    if (typeof window === 'undefined') return;
+    if (this.persistentDirectCacheSaveTimer !== null) return;
+    this.persistentDirectCacheSaveTimer = window.setTimeout(() => {
+      this.persistentDirectCacheSaveTimer = null;
+      try {
+        const entries = Array.from(this.prefetchedNativeCandidates.entries())
+          .map(([k, val]) => ({
+            k,
+            ts: val.ts || Date.now(),
+            candidates: val.candidates.filter((c) => c?.url && c.source !== 'youtube').slice(0, 3),
+            videoIds: val.videoIds.slice(0, 3),
+          }))
+          .filter((e) => e.candidates.length > 0)
+          .sort((a, b) => b.ts - a.ts)
+          .slice(0, 1200);
+        const obj: Record<string, { ts: number; candidates: NativeAudioCandidate[]; videoIds: string[] }> = {};
+        for (const e of entries) {
+          obj[e.k] = { ts: e.ts, candidates: e.candidates, videoIds: e.videoIds };
+        }
+        window.localStorage.setItem('sonora_resolved_direct_urls_v1', JSON.stringify(obj));
+      } catch {
+        // Ignore quota errors
+      }
+    }, 1000);
   }
 
   private schedulePersistTrackCache(): void {
@@ -1527,7 +1664,7 @@ class SonoraAudioEngine {
         const entries = Array.from(this.fullTrackCache.entries())
           .map(([k, ids]) => ({ k, ids, ts: this.persistentTrackCacheMeta.get(k) || Date.now() }))
           .sort((a, b) => b.ts - a.ts)
-          .slice(0, 600);
+          .slice(0, 2500);
         const obj: Record<string, { ids: string[]; ts: number }> = {};
         for (const e of entries) {
           obj[e.k] = { ids: e.ids, ts: e.ts };
@@ -1539,7 +1676,7 @@ class SonoraAudioEngine {
     }, 800);
   }
 
-  private resolveFullTrackIds(track: Track): Promise<string[]> {
+  private resolveFullTrackIds(track: Track, forceRefresh = false): Promise<string[]> {
     if (track.source === 'catalog' || track.source === 'radio' || track.source === 'podcast') {
       return Promise.resolve([]);
     }
@@ -1551,14 +1688,20 @@ class SonoraAudioEngine {
     }
     this.ensurePersistentTrackCacheLoaded();
     const key = this.getFullTrackCacheKey(track);
-    const cached = this.fullTrackCache.get(key);
-    if (cached && cached.length > 0) return Promise.resolve(cached);
+    if (!forceRefresh) {
+      const cached = this.fullTrackCache.get(key);
+      if (cached && cached.length > 0) return Promise.resolve(cached);
+    } else {
+      this.fullTrackCache.delete(key);
+      this.persistentTrackCacheMeta.delete(key);
+      this.schedulePersistTrackCache();
+    }
 
-    const inflight = this.inflightFullTrack.get(key);
+    const inflight = !forceRefresh ? this.inflightFullTrack.get(key) : undefined;
     if (inflight) return inflight;
 
     const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-    const req = fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album)
+    const req = fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album, forceRefresh)
       .then((ids) => {
         if (ids.length > 0) {
           this.fullTrackCache.set(key, ids);
@@ -1636,7 +1779,7 @@ class SonoraAudioEngine {
         resolve(player);
       };
 
-      const timeout = window.setTimeout(() => finish(null), 5000);
+      const timeout = window.setTimeout(() => finish(null), 6000);
 
       const mountPlayer = () => {
         if (!window.YT?.Player) {
@@ -1743,6 +1886,17 @@ class SonoraAudioEngine {
       this.clearYtWatchdog();
       this.clearYtBgFallbackTimer();
       this.startKeepAlive();
+      // Promote the proven-working YouTube videoId to index 0 and save permanently
+      if (this.currentTrack && !this.currentTrack.id.startsWith('yt_')) {
+        const workingId = this.ytCandidates[this.ytCandidateIndex];
+        if (workingId && /^[A-Za-z0-9_-]{11}$/.test(workingId)) {
+          const cacheKey = this.getFullTrackCacheKey(this.currentTrack);
+          const reordered = [workingId, ...this.ytCandidates.filter((id) => id !== workingId)];
+          this.fullTrackCache.set(cacheKey, reordered);
+          this.persistentTrackCacheMeta.set(cacheKey, Date.now());
+          this.schedulePersistTrackCache();
+        }
+      }
       if (isNativeApp()) {
         this.syncAndroidNativeMedia(true, this.currentTrack);
       }
@@ -1824,6 +1978,41 @@ class SonoraAudioEngine {
     }
 
     const triedIds = new Set(this.ytCandidates);
+    // If the permanently cached link(s) died, evict them and search fresh once!
+    if (
+      !track.id.startsWith('yt_') &&
+      this.ytRefreshAttemptedGen !== gen &&
+      this.ytPlayer &&
+      track.title
+    ) {
+      this.ytRefreshAttemptedGen = gen;
+      this.fullTrackCache.delete(cacheKey);
+      this.persistentTrackCacheMeta.delete(cacheKey);
+      this.schedulePersistTrackCache();
+      const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
+      void fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album, true).then((freshIds) => {
+        if (this.playGeneration !== gen || !this.isPlaying || !this.usingYouTubeStream || !this.ytPlayer) {
+          return;
+        }
+        const unseen = freshIds.filter((id) => !triedIds.has(id));
+        if (unseen.length > 0) {
+          this.ytCandidates = [...this.ytCandidates, ...unseen];
+          this.fullTrackCache.set(cacheKey, unseen);
+          this.persistentTrackCacheMeta.set(cacheKey, Date.now());
+          this.schedulePersistTrackCache();
+          this.ytCandidateIndex = triedIds.size;
+          this.ytHasStartedPlaying = false;
+          this.ytPlayer.loadVideoById({ videoId: unseen[0], startSeconds: 0 });
+          this.ytPlayer.playVideo();
+          this.armYtWatchdog(gen);
+          return;
+        }
+        this.ytFailedGen = gen;
+        this.stopYtOnly(true);
+        void this.playPreviewOrSynth(track, 0, gen);
+      });
+      return;
+    }
     if (
       track.id.startsWith('yt_') &&
       this.ytAltSearchedGen !== gen &&
@@ -1832,7 +2021,7 @@ class SonoraAudioEngine {
     ) {
       this.ytAltSearchedGen = gen;
       const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
-      void fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album).then((altIds) => {
+      void fetchFullTrackVideoIds(track.title, track.artist, expectedDur, track.album, true).then((altIds) => {
         if (this.playGeneration !== gen || !this.isPlaying || !this.usingYouTubeStream || !this.ytPlayer) {
           return;
         }
@@ -1935,7 +2124,7 @@ class SonoraAudioEngine {
       const state = this.ytPlayer?.getPlayerState?.();
       if (this.ytHasStartedPlaying || state === 1 || state === 3) return;
       this.handleYtError();
-    }, isNativeApp() ? 5500 : 3000);
+    }, isNativeApp() ? 4200 : 3000);
   }
 
   private clearYtPollTimer(): void {
@@ -2053,7 +2242,7 @@ class SonoraAudioEngine {
     if (this.isAndroidNative()) {
       const prefetchSeq = ++this.nativePrefetchSeq;
       const existingCached = this.prefetchedNativeCandidates.get(cacheKey);
-      if (existingCached && Date.now() - existingCached.ts < 10 * 60 * 1000 && existingCached.candidates.length > 0) {
+      if (existingCached && existingCached.candidates.length > 0) {
         const best = existingCached.candidates[0];
         const payload = {
           trackId: track.id,
@@ -2088,7 +2277,7 @@ class SonoraAudioEngine {
           }
         };
         pushList(candidates);
-        if (prev && Date.now() - prev.ts < 20 * 60 * 1000) {
+        if (prev && prev.candidates.length > 0) {
           pushList(prev.candidates);
         }
         // Prefer official YouTube album streams first, then SoundCloud progressive/HLS, then Audius
@@ -2176,7 +2365,7 @@ class SonoraAudioEngine {
     const expectedDur = track.durationMs > 35000 ? Math.round(track.durationMs / 1000) : undefined;
     if (this.isAndroidNative()) {
       const existing = this.prefetchedNativeCandidates.get(cacheKey);
-      if (existing && Date.now() - existing.ts < 20 * 60 * 1000 && existing.candidates.length > 0) {
+      if (existing && existing.candidates.length > 0) {
         return;
       }
       const altPromise = fetchAltTrackDirectAudioCandidates(track.title, track.artist, expectedDur, false, track.album);
@@ -2222,7 +2411,7 @@ class SonoraAudioEngine {
       const hasCachedStream = this.isAndroidNative()
         ? (() => {
             const c = this.prefetchedNativeCandidates.get(key);
-            return Boolean(c && Date.now() - c.ts < 20 * 60 * 1000 && c.candidates.length > 0);
+            return Boolean(c && c.candidates.length > 0);
           })()
         : this.prefetchedStreamMap.has(key);
 
@@ -2269,7 +2458,7 @@ class SonoraAudioEngine {
               job.track.durationMs > 35000 ? Math.round(job.track.durationMs / 1000) : undefined;
             if (this.isAndroidNative()) {
               const existing = this.prefetchedNativeCandidates.get(key);
-              if (!existing || Date.now() - existing.ts >= 20 * 60 * 1000 || existing.candidates.length === 0) {
+              if (!existing || existing.candidates.length === 0) {
                 const cands = await fetchAltTrackDirectAudioCandidates(
                   job.track.title,
                   job.track.artist,
@@ -2507,15 +2696,18 @@ class SonoraAudioEngine {
         }
         const cacheKey = this.getFullTrackCacheKey(track);
 
-        // Instant playback (0ms network wait) if this track was already prefetched!
+        const ytDirectBlocked = this.ytDirectBlockedUntilMs > Date.now();
+        const prewarmedYtPromise = ytDirectBlocked ? this.ensureYouTubePlayer() : Promise.resolve(null);
+
+        // Instant playback (0ms network wait) if this track has a saved working link!
+        this.ensurePersistentTrackCacheLoaded();
         const prefetchedNative = this.prefetchedNativeCandidates.get(cacheKey);
-        if (
-          prefetchedNative &&
-          Date.now() - prefetchedNative.ts < 20 * 60 * 1000 &&
-          prefetchedNative.candidates.length > 0
-        ) {
-          for (let i = 0; i < prefetchedNative.candidates.length; i += 1) {
-            const cachedCand = prefetchedNative.candidates[i];
+        if (prefetchedNative && prefetchedNative.candidates.length > 0) {
+          const usableCached = ytDirectBlocked
+            ? prefetchedNative.candidates.filter((c) => c.source !== 'youtube')
+            : prefetchedNative.candidates;
+          for (let i = 0; i < usableCached.length; i += 1) {
+            const cachedCand = usableCached[i];
             if (!cachedCand?.url) continue;
             if (
               await this.playNativeAudioStream(
@@ -2525,14 +2717,16 @@ class SonoraAudioEngine {
                 gen,
                 cachedCand.userAgent || NATIVE_VR_USER_AGENT,
                 prefetchedNative.videoIds,
-                prefetchedNative.candidates.slice(i),
+                usableCached.slice(i),
               )
             ) {
               return;
             }
             if (this.playGeneration !== gen || !this.isPlaying) return;
           }
-          this.prefetchedNativeCandidates.delete(cacheKey);
+          if (!ytDirectBlocked) {
+            this.prefetchedNativeCandidates.delete(cacheKey);
+          }
         }
 
         const videoIdsPromise = this.resolveFullTrackIds(track);
@@ -2547,7 +2741,7 @@ class SonoraAudioEngine {
         let resolvedVideoIds: string[] = [];
         const ytCandidatesPromise = videoIdsPromise.then(async (ids) => {
           resolvedVideoIds = ids;
-          if (ids.length === 0) return [] as NativeAudioCandidate[];
+          if (ids.length === 0 || ytDirectBlocked) return [] as NativeAudioCandidate[];
           return fetchFullTrackDirectAudioCandidates(ids, track.title, track.artist, expectedDur, false, track.album);
         });
 
@@ -2666,20 +2860,82 @@ class SonoraAudioEngine {
           return false;
         };
 
-        // Start playback IMMEDIATELY (0ms wait) on the first non-empty candidate from either YT or open archives.
-        // Never kill slow mobile searches at 2.3s — allow up to 10s total across both sources!
+        const isHlsCand = (c: NativeAudioCandidate) =>
+          c.videoId.startsWith('sc_hls_') || c.videoId.startsWith('pt_hls_');
+
+        // Fast path: when direct googlevideo.com URLs returned HTTP 403 recently, jump straight
+        // to the prewarmed YouTube IFrame Player once videoIds arrive (~0.8-2s total startup)
+        // unless a verified official open-archive stream is already available for ExoPlayer.
+        if (ytDirectBlocked && !document.hidden) {
+          const fastIds = await Promise.race([
+            videoIdsPromise.then((ids) => {
+              resolvedVideoIds = ids;
+              return ids;
+            }),
+            new Promise<string[]>((resolve) => window.setTimeout(() => resolve([]), 3800)),
+          ]);
+          if (this.playGeneration !== gen || !this.isPlaying) return;
+          const verifiedFastAlt = earlyAlt.filter((c) => Boolean(c.isVerifiedOfficial));
+          if (verifiedFastAlt.length > 0) {
+            const orderedVerified = mergeUnique([
+              verifiedFastAlt.filter((c) => !isHlsCand(c)),
+              verifiedFastAlt.filter((c) => isHlsCand(c)),
+            ]);
+            if (await tryCandidatesList(orderedVerified)) return;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+          }
+          if (fastIds.length > 0) {
+            const ytPlayer = await prewarmedYtPromise;
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (ytPlayer) {
+              this.nativeYtIframeFallbackGen = gen;
+              this.nativePendingFallbackError = {
+                gen,
+                track,
+                message: 'No se pudo reproducir la canción en YouTube desde el móvil.',
+                code: 'STREAM_ERROR',
+                detail: 'Streams directos de YouTube bloqueados temporalmente (HTTP 403).',
+                sourcesChecked: ['YouTube Music', 'SoundCloud', 'Audius', 'Odysee', 'Dailymotion'],
+              };
+              this.lastYtErrorCode = null;
+              this.syncAndroidNativeMedia(true, track);
+              if (this.startYouTubePlayback(fastIds, ytPlayer, startSec, gen)) {
+                return;
+              }
+              this.nativePendingFallbackError = null;
+            }
+          }
+        }
+
+        // Start playback quickly on verified official candidates from either YT or open archives.
+        // If only unverified SoundCloud/Audius uploads arrive first, wait up to 1600ms for official
+        // YouTube Music so fan covers/retunings/remixes never beat the original studio track.
         let winner = await waitForFirstCandidates(TOTAL_SEARCH_BUDGET_MS);
         if (this.playGeneration !== gen || !this.isPlaying) return;
 
+        if (winner === 'alt') {
+          const verifiedAltCheck = earlyAlt.filter((c) => Boolean(c.isVerifiedOfficial));
+          if (verifiedAltCheck.length === 0 && !ytSettled && !ytDirectBlocked) {
+            const waitOfficialMs = Math.min(1600, Math.max(250, TOTAL_SEARCH_BUDGET_MS - (Date.now() - searchStartMs)));
+            const ytWinner = await waitForFirstCandidates(waitOfficialMs, false, true);
+            if (this.playGeneration !== gen || !this.isPlaying) return;
+            if (ytWinner === 'yt') {
+              winner = 'yt';
+            }
+          }
+        }
+
         if (winner === 'yt' || winner === 'alt') {
+          const verifiedAlt = earlyAlt.filter((c) => Boolean(c.isVerifiedOfficial));
+          const unverifiedAlt = earlyAlt.filter((c) => !c.isVerifiedOfficial);
+          const verifiedNonHls = verifiedAlt.filter((c) => !isHlsCand(c));
+          const verifiedHls = verifiedAlt.filter((c) => isHlsCand(c));
+          const unverifiedNonHls = unverifiedAlt.filter((c) => !isHlsCand(c));
+          const unverifiedHls = unverifiedAlt.filter((c) => isHlsCand(c));
           const orderedFirst =
             winner === 'yt'
-              ? mergeUnique([earlyYt, earlyAlt])
-              : mergeUnique([
-                  earlyAlt.filter((c) => !c.videoId.startsWith('sc_hls_') && !c.videoId.startsWith('pt_hls_')),
-                  earlyYt,
-                  earlyAlt.filter((c) => c.videoId.startsWith('sc_hls_') || c.videoId.startsWith('pt_hls_')),
-                ]);
+              ? mergeUnique([earlyYt, verifiedNonHls, verifiedHls, unverifiedNonHls, unverifiedHls])
+              : mergeUnique([verifiedNonHls, earlyYt, verifiedHls, unverifiedNonHls, unverifiedHls]);
           if (await tryCandidatesList(orderedFirst)) return;
           if (this.playGeneration !== gen || !this.isPlaying) return;
 
