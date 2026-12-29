@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BadgeCheck,
@@ -269,6 +269,150 @@ function loadPlaybackSession(): PlaybackSessionSnapshot | null {
     return null;
   }
 }
+
+interface FastSearchInputProps {
+  inputRef: React.RefObject<HTMLInputElement | null>;
+  externalValue: string;
+  onDebouncedChange: (val: string) => void;
+  onFirstTypeNavigate?: () => void;
+  onFocus?: () => void;
+  placeholder: string;
+  className: string;
+  clearButtonClassName: string;
+  clearAriaLabel: string;
+}
+
+const FastSearchInput = memo(function FastSearchInput({
+  inputRef,
+  externalValue,
+  onDebouncedChange,
+  onFirstTypeNavigate,
+  onFocus,
+  placeholder,
+  className,
+  clearButtonClassName,
+  clearAriaLabel,
+}: FastSearchInputProps) {
+  const [draft, setDraft] = useState(externalValue);
+  const composingRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const lastEmittedRef = useRef(externalValue);
+  const pendingEmitsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (composingRef.current) return;
+    if (externalValue === lastEmittedRef.current) {
+      pendingEmitsRef.current.clear();
+      return;
+    }
+    if (externalValue !== '' && pendingEmitsRef.current.has(externalValue)) {
+      pendingEmitsRef.current.delete(externalValue);
+      return;
+    }
+    pendingEmitsRef.current.clear();
+    lastEmittedRef.current = externalValue;
+    setDraft(externalValue);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, [externalValue]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    },
+    [],
+  );
+
+  const scheduleEmit = (val: string, immediate = false) => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const emit = () => {
+      if (val === lastEmittedRef.current) return;
+      lastEmittedRef.current = val;
+      if (val !== '') {
+        if (pendingEmitsRef.current.size > 20) {
+          pendingEmitsRef.current.clear();
+        }
+        pendingEmitsRef.current.add(val);
+      } else {
+        pendingEmitsRef.current.clear();
+      }
+      startTransition(() => {
+        onDebouncedChange(val);
+      });
+    };
+    if (immediate) {
+      emit();
+    } else {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        emit();
+      }, 240);
+    }
+  };
+
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="search"
+        enterKeyHint="search"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        value={draft}
+        onFocus={onFocus}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composingRef.current = false;
+          const val = e.currentTarget.value;
+          setDraft(val);
+          scheduleEmit(val, false);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            scheduleEmit(e.currentTarget.value, true);
+            e.currentTarget.blur();
+            (document.activeElement as HTMLElement | null)?.blur?.();
+          }
+        }}
+        onChange={(e) => {
+          const val = e.target.value;
+          setDraft(val);
+          onFirstTypeNavigate?.();
+          if (!composingRef.current) {
+            scheduleEmit(val, val === '');
+          }
+        }}
+        placeholder={placeholder}
+        className={className}
+      />
+      {draft ? (
+        <button
+          type="button"
+          onClick={() => {
+            setDraft('');
+            scheduleEmit('', true);
+            inputRef.current?.focus();
+          }}
+          aria-label={clearAriaLabel}
+          className={clearButtonClassName}
+        >
+          <X className="w-4 h-4" />
+        </button>
+      ) : null}
+    </>
+  );
+});
 
 export default function App() {
   const initialSnapshot = useMemo(() => loadLocalSnapshot(), []);
@@ -2134,6 +2278,16 @@ export default function App() {
 
   const activeSearchTerm = (searchQuery.trim() || selectedGenre || '').trim();
 
+  const handleDebouncedSearchChange = useCallback((val: string) => {
+    setSearchQuery(val);
+  }, []);
+
+  const handleSearchFocusNavigate = useCallback(() => {
+    if (currentView.type !== 'search') {
+      navigateTo({ type: 'search' });
+    }
+  }, [currentView.type, navigateTo]);
+
   useEffect(() => {
     if (!activeSearchTerm) {
       setIsSearching(false);
@@ -2142,8 +2296,8 @@ export default function App() {
     }
 
     const controller = new AbortController();
-    setIsSearching(true);
     const timer = window.setTimeout(async () => {
+      setIsSearching(true);
       try {
         const data = await searchCatalog(activeSearchTerm, controller.signal);
         const fetchedTracks = data.tracks;
@@ -2182,7 +2336,7 @@ export default function App() {
           setIsSearching(false);
         }
       }
-    }, 280);
+    }, 60);
 
     return () => {
       controller.abort();
@@ -3204,39 +3358,17 @@ export default function App() {
             >
               <Search className="w-4 h-4" />
             </button>
-            <input
-              ref={searchInputRef}
-              type="search"
-              enterKeyHint="search"
-              value={searchQuery}
-              onFocus={() => {
-                if (currentView.type !== 'search') navigateTo({ type: 'search' });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.currentTarget.blur();
-                  (document.activeElement as HTMLElement | null)?.blur?.();
-                }
-              }}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                if (currentView.type !== 'search') navigateTo({ type: 'search' });
-              }}
+            <FastSearchInput
+              inputRef={searchInputRef}
+              externalValue={searchQuery}
+              onDebouncedChange={handleDebouncedSearchChange}
+              onFocus={handleSearchFocusNavigate}
+              onFirstTypeNavigate={handleSearchFocusNavigate}
               placeholder="¿Qué quieres reproducir?"
               className="w-full h-10 pl-10 pr-20 text-sm bg-[#1f1f1f] hover:bg-[#2a2a2a] focus:bg-[#242424] border border-transparent focus:border-white/30 rounded-full text-white placeholder-zinc-400 focus:outline-none transition-colors [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
+              clearButtonClassName="absolute right-10 text-zinc-400 hover:text-white p-1"
+              clearAriaLabel="Limpiar búsqueda"
             />
-            {searchQuery ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                }}
-                aria-label="Limpiar búsqueda"
-                className="absolute right-10 text-zinc-400 hover:text-white p-1"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            ) : null}
             <button
               type="button"
               onClick={() => {
@@ -4159,31 +4291,15 @@ export default function App() {
                 </button>
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    ref={pageSearchInputRef}
-                    type="search"
-                    enterKeyHint="search"
-                    value={searchQuery}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.currentTarget.blur();
-                        (document.activeElement as HTMLElement | null)?.blur?.();
-                      }
-                    }}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                  <FastSearchInput
+                    inputRef={pageSearchInputRef}
+                    externalValue={searchQuery}
+                    onDebouncedChange={handleDebouncedSearchChange}
                     placeholder="Busca canciones, artistas, álbumes o playlists..."
                     className="w-full h-11 pl-10 pr-9 text-sm bg-[#242424] border border-white/10 focus:border-white/40 rounded-full text-white placeholder-zinc-400 focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
+                    clearButtonClassName="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                    clearAriaLabel="Borrar búsqueda"
                   />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchQuery('')}
-                      aria-label="Borrar búsqueda"
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
                 </div>
               </form>
 
@@ -4436,7 +4552,7 @@ export default function App() {
                     <section className="space-y-3">
                       <h2 className="text-lg font-bold text-white">Más canciones</h2>
                       <TrackTable
-                        tracks={searchTracks.slice(5)}
+                        tracks={searchTracks.slice(5, 85)}
                         currentTrackId={currentTrackId}
                         isPlaying={isPlaying}
                         favoriteIds={favoriteSet}
