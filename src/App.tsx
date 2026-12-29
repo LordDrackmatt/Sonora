@@ -1,6 +1,8 @@
 import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   BadgeCheck,
   Check,
   ChevronDown,
@@ -114,7 +116,11 @@ import { PlaylistModal } from './components/PlaylistModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RightPanel } from './components/RightPanel';
 import { SpotifyImporter } from './components/SpotifyImporter';
-import { TrackTable } from './components/TrackTable';
+import {
+  TrackTable,
+  type TrackSortDirection,
+  type TrackSortField,
+} from './components/TrackTable';
 
 const LOCAL_STORAGE_KEY = 'sonora_library_v2';
 
@@ -497,6 +503,31 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
   const [playlistFilterText, setPlaylistFilterText] = useState('');
+  const [playlistSortById, setPlaylistSortById] = useState<
+    Record<string, { field: TrackSortField; direction: TrackSortDirection }>
+  >(() => {
+    try {
+      const raw = window.localStorage.getItem('sonora_playlist_sort_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { field?: TrackSortField; direction?: TrackSortDirection }
+      >;
+      const valid: Record<string, { field: TrackSortField; direction: TrackSortDirection }> = {};
+      for (const [k, v] of Object.entries(parsed || {})) {
+        if (
+          v &&
+          (v.field === 'default' || v.field === 'title' || v.field === 'artist' || v.field === 'duration') &&
+          (v.direction === 'asc' || v.direction === 'desc')
+        ) {
+          valid[k] = { field: v.field, direction: v.direction };
+        }
+      }
+      return valid;
+    } catch {
+      return {};
+    }
+  });
 
   // Remote live catalog search & dynamic artist/album hydration
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -2443,20 +2474,91 @@ export default function App() {
         null
       : null;
 
+  const sortTrackList = useCallback(
+    (tracks: Track[], sort: { field: TrackSortField; direction: TrackSortDirection }): Track[] => {
+      if (sort.field === 'default' || tracks.length <= 1) return tracks;
+      const factor = sort.direction === 'asc' ? 1 : -1;
+      const copy = [...tracks];
+      copy.sort((a, b) => {
+        if (sort.field === 'title') {
+          const cmp = a.title.localeCompare(b.title, 'es', { sensitivity: 'base', numeric: true });
+          if (cmp !== 0) return cmp * factor;
+          return a.artist.localeCompare(b.artist, 'es', { sensitivity: 'base', numeric: true }) * factor;
+        }
+        if (sort.field === 'artist') {
+          const cmp = a.artist.localeCompare(b.artist, 'es', { sensitivity: 'base', numeric: true });
+          if (cmp !== 0) return cmp * factor;
+          const alb = (a.album || '').localeCompare(b.album || '', 'es', { sensitivity: 'base', numeric: true });
+          if (alb !== 0) return alb * factor;
+          return a.title.localeCompare(b.title, 'es', { sensitivity: 'base', numeric: true }) * factor;
+        }
+        const diff = (a.durationMs || 0) - (b.durationMs || 0);
+        if (diff !== 0) return diff * factor;
+        return a.title.localeCompare(b.title, 'es', { sensitivity: 'base', numeric: true });
+      });
+      return copy;
+    },
+    [],
+  );
+
+  const persistPlaylistSort = useCallback(
+    (next: Record<string, { field: TrackSortField; direction: TrackSortDirection }>) => {
+      try {
+        window.localStorage.setItem('sonora_playlist_sort_v1', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [],
+  );
+
+  const updateListSort = useCallback(
+    (listKey: string, field: TrackSortField, direction?: TrackSortDirection) => {
+      setPlaylistSortById((prev) => {
+        const cur = prev[listKey] ?? { field: 'default', direction: 'asc' };
+        const nextDir: TrackSortDirection =
+          direction ?? (field === 'default' ? 'asc' : cur.field === field ? (cur.direction === 'asc' ? 'desc' : 'asc') : 'asc');
+        const next = { ...prev };
+        if (field === 'default') {
+          delete next[listKey];
+        } else {
+          next[listKey] = { field, direction: nextDir };
+        }
+        persistPlaylistSort(next);
+        return next;
+      });
+    },
+    [persistPlaylistSort],
+  );
+
+  const activePlaylistSort = activePlaylist
+    ? playlistSortById[activePlaylist.id] ?? { field: 'default' as TrackSortField, direction: 'asc' as TrackSortDirection }
+    : { field: 'default' as TrackSortField, direction: 'asc' as TrackSortDirection };
+
+  const favoritesSort =
+    playlistSortById['__favorites__'] ?? { field: 'default' as TrackSortField, direction: 'asc' as TrackSortDirection };
+
+  const sortedFavoriteTracks = useMemo(
+    () => sortTrackList(favoriteTracks, favoritesSort),
+    [favoriteTracks, favoritesSort, sortTrackList],
+  );
+
   const activePlaylistTracks = useMemo(() => {
     if (!activePlaylist) return [];
     const tracks = activePlaylist.trackIds
       .map((id) => tracksById[id])
       .filter((t): t is Track => Boolean(t));
     const q = playlistFilterText.trim().toLowerCase();
-    if (!q) return tracks;
-    return tracks.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.artist.toLowerCase().includes(q) ||
-        t.album.toLowerCase().includes(q),
-    );
-  }, [activePlaylist, tracksById, playlistFilterText]);
+    const filtered = !q
+      ? tracks
+      : tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.album.toLowerCase().includes(q),
+        );
+    return sortTrackList(filtered, activePlaylistSort);
+  }, [activePlaylist, tracksById, playlistFilterText, activePlaylistSort, sortTrackList]);
 
   // Pre-resolve tracks in background when opening a playlist or favorites list
   useEffect(() => {
@@ -4609,40 +4711,82 @@ export default function App() {
               </div>
 
               <div className="px-6 py-5 space-y-5">
-                <div className="flex items-center gap-4">
-                  <button
-                    type="button"
-                    disabled={favoriteTracks.length === 0}
-                    onClick={() => {
-                      if (favoriteTracks[0]) playTrackNow(favoriteTracks[0], favoriteTracks);
-                    }}
-                    aria-label="Reproducir Canciones que te gustan"
-                    className="w-14 h-14 rounded-full bg-[#1ed760] hover:scale-105 disabled:opacity-40 text-black flex items-center justify-center transition-transform shadow-xl"
-                  >
-                    <Play className="w-6 h-6 fill-black ml-0.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={favoriteTracks.length === 0}
-                    onClick={() => {
-                      setShuffle(true);
-                      const pick = favoriteTracks[Math.floor(Math.random() * favoriteTracks.length)];
-                      if (pick) playTrackNow(pick, favoriteTracks);
-                    }}
-                    aria-label="Modo aleatorio"
-                    className="p-2 text-zinc-400 hover:text-white disabled:opacity-40"
-                  >
-                    <Shuffle className="w-6 h-6" />
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-4">
+                    <button
+                      type="button"
+                      disabled={sortedFavoriteTracks.length === 0}
+                      onClick={() => {
+                        if (sortedFavoriteTracks[0]) playTrackNow(sortedFavoriteTracks[0], sortedFavoriteTracks);
+                      }}
+                      aria-label="Reproducir Canciones que te gustan"
+                      className="w-14 h-14 rounded-full bg-[#1ed760] hover:scale-105 disabled:opacity-40 text-black flex items-center justify-center transition-transform shadow-xl"
+                    >
+                      <Play className="w-6 h-6 fill-black ml-0.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sortedFavoriteTracks.length === 0}
+                      onClick={() => {
+                        setShuffle(true);
+                        const pick = sortedFavoriteTracks[Math.floor(Math.random() * sortedFavoriteTracks.length)];
+                        if (pick) playTrackNow(pick, sortedFavoriteTracks);
+                      }}
+                      aria-label="Modo aleatorio"
+                      className="p-2 text-zinc-400 hover:text-white disabled:opacity-40"
+                    >
+                      <Shuffle className="w-6 h-6" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Ordenar canciones"
+                      value={favoritesSort.field}
+                      onChange={(e) =>
+                        updateListSort('__favorites__', e.target.value as TrackSortField, 'asc')
+                      }
+                      className="px-3 py-1.5 text-xs bg-[#1f1f1f] border border-white/10 rounded-full text-zinc-200 focus:outline-none focus:border-white/30"
+                    >
+                      <option value="default">Orden original</option>
+                      <option value="title">Por nombre</option>
+                      <option value="artist">Por grupo</option>
+                      <option value="duration">Por duración</option>
+                    </select>
+                    {favoritesSort.field !== 'default' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateListSort(
+                            '__favorites__',
+                            favoritesSort.field,
+                            favoritesSort.direction === 'asc' ? 'desc' : 'asc',
+                          )
+                        }
+                        aria-label={favoritesSort.direction === 'asc' ? 'Cambiar a descendente' : 'Cambiar a ascendente'}
+                        title={favoritesSort.direction === 'asc' ? 'Ascendente' : 'Descendente'}
+                        className="p-1.5 bg-[#1f1f1f] hover:bg-[#2a2a2a] border border-white/10 rounded-full text-zinc-200 transition-colors"
+                      >
+                        {favoritesSort.direction === 'asc' ? (
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <TrackTable
-                  tracks={favoriteTracks}
+                  tracks={sortedFavoriteTracks}
                   currentTrackId={currentTrackId}
                   isPlaying={isPlaying}
                   favoriteIds={favoriteSet}
                   playlists={playlists}
                   inlineEntityLinks={false}
+                  sortField={favoritesSort.field}
+                  sortDirection={favoritesSort.direction}
+                  onSortChange={(field) => updateListSort('__favorites__', field)}
                   onPlayTrack={playTrackNow}
                   onTogglePlay={handleTogglePlay}
                   onToggleFavorite={handleToggleFavorite}
@@ -4764,13 +4908,51 @@ export default function App() {
                     )}
                   </div>
 
-                  <input
-                    type="text"
-                    value={playlistFilterText}
-                    onChange={(e) => setPlaylistFilterText(e.target.value)}
-                    placeholder="Buscar en esta playlist"
-                    className="px-3.5 py-1.5 text-xs bg-[#1f1f1f] rounded-full text-zinc-200 placeholder-zinc-400 focus:outline-none"
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label="Ordenar playlist"
+                        value={activePlaylistSort.field}
+                        onChange={(e) =>
+                          updateListSort(activePlaylist.id, e.target.value as TrackSortField, 'asc')
+                        }
+                        className="px-3 py-1.5 text-xs bg-[#1f1f1f] border border-white/10 rounded-full text-zinc-200 focus:outline-none focus:border-white/30"
+                      >
+                        <option value="default">Orden original</option>
+                        <option value="title">Por nombre</option>
+                        <option value="artist">Por grupo</option>
+                        <option value="duration">Por duración</option>
+                      </select>
+                      {activePlaylistSort.field !== 'default' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateListSort(
+                              activePlaylist.id,
+                              activePlaylistSort.field,
+                              activePlaylistSort.direction === 'asc' ? 'desc' : 'asc',
+                            )
+                          }
+                          aria-label={activePlaylistSort.direction === 'asc' ? 'Cambiar a descendente' : 'Cambiar a ascendente'}
+                          title={activePlaylistSort.direction === 'asc' ? 'Ascendente' : 'Descendente'}
+                          className="p-1.5 bg-[#1f1f1f] hover:bg-[#2a2a2a] border border-white/10 rounded-full text-zinc-200 transition-colors"
+                        >
+                          {activePlaylistSort.direction === 'asc' ? (
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={playlistFilterText}
+                      onChange={(e) => setPlaylistFilterText(e.target.value)}
+                      placeholder="Buscar en esta playlist"
+                      className="px-3.5 py-1.5 text-xs bg-[#1f1f1f] rounded-full text-zinc-200 placeholder-zinc-400 focus:outline-none"
+                    />
+                  </div>
                 </div>
 
                 <TrackTable
@@ -4780,6 +4962,9 @@ export default function App() {
                   favoriteIds={favoriteSet}
                   playlists={playlists}
                   inlineEntityLinks={false}
+                  sortField={activePlaylistSort.field}
+                  sortDirection={activePlaylistSort.direction}
+                  onSortChange={(field) => updateListSort(activePlaylist.id, field)}
                   onPlayTrack={(track, list) => {
                     recordRecentContext({
                       kind: 'playlist',
