@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Check,
   Disc3,
   Download,
@@ -16,6 +18,9 @@ import {
 import type { Playlist, Track, TrackPlaybackError } from '../types/music';
 import { formatDurationMs } from '../lib/formatters';
 import { CoverImage } from './CoverImage';
+
+export type TrackSortField = 'default' | 'title' | 'artist' | 'duration';
+export type TrackSortDirection = 'asc' | 'desc';
 
 interface TrackTableProps {
   tracks: Track[];
@@ -37,6 +42,9 @@ interface TrackTableProps {
   inlineEntityLinks?: boolean;
   showAlbumColumn?: boolean;
   emptyMessage?: string;
+  sortField?: TrackSortField;
+  sortDirection?: TrackSortDirection;
+  onSortChange?: (field: TrackSortField) => void;
 }
 
 export function TrackTable({
@@ -59,6 +67,9 @@ export function TrackTable({
   inlineEntityLinks = true,
   showAlbumColumn = true,
   emptyMessage = 'No hay canciones en esta lista todavía.',
+  sortField = 'default',
+  sortDirection = 'asc',
+  onSortChange,
 }: TrackTableProps) {
   const [openMenuIdx, setOpenMenuIdx] = useState<number | null>(null);
   const [showPlaylistSub, setShowPlaylistSub] = useState(false);
@@ -138,10 +149,77 @@ export function TrackTable({
             : 'grid-cols-[28px_minmax(0,1fr)_auto] sm:grid-cols-[36px_minmax(0,1fr)_110px]'
         }`}
       >
-        <span className="text-center">#</span>
-        <span>Título</span>
+        {onSortChange ? (
+          <button
+            type="button"
+            onClick={() => onSortChange('default')}
+            title="Orden original"
+            className={`text-center hover:text-white transition-colors ${
+              sortField === 'default' ? 'text-white' : ''
+            }`}
+          >
+            #
+          </button>
+        ) : (
+          <span className="text-center">#</span>
+        )}
+        {onSortChange ? (
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => onSortChange('title')}
+              className={`inline-flex items-center gap-1 hover:text-white transition-colors ${
+                sortField === 'title' ? 'text-[#1ed760]' : ''
+              }`}
+            >
+              <span>Título</span>
+              {sortField === 'title' &&
+                (sortDirection === 'asc' ? (
+                  <ArrowUp className="w-3 h-3" />
+                ) : (
+                  <ArrowDown className="w-3 h-3" />
+                ))}
+            </button>
+            <span className="text-zinc-600 select-none" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => onSortChange('artist')}
+              className={`inline-flex items-center gap-1 hover:text-white transition-colors ${
+                sortField === 'artist' ? 'text-[#1ed760]' : ''
+              }`}
+            >
+              <span>Grupo</span>
+              {sortField === 'artist' &&
+                (sortDirection === 'asc' ? (
+                  <ArrowUp className="w-3 h-3" />
+                ) : (
+                  <ArrowDown className="w-3 h-3" />
+                ))}
+            </button>
+          </div>
+        ) : (
+          <span>Título</span>
+        )}
         {showAlbumColumn && <span className="hidden sm:block">Álbum</span>}
-        <span className="text-right pr-2">Duración</span>
+        {onSortChange ? (
+          <button
+            type="button"
+            onClick={() => onSortChange('duration')}
+            className={`inline-flex items-center justify-end gap-1 pr-2 hover:text-white transition-colors ${
+              sortField === 'duration' ? 'text-[#1ed760]' : ''
+            }`}
+          >
+            <span>Duración</span>
+            {sortField === 'duration' &&
+              (sortDirection === 'asc' ? (
+                <ArrowUp className="w-3 h-3" />
+              ) : (
+                <ArrowDown className="w-3 h-3" />
+              ))}
+          </button>
+        ) : (
+          <span className="text-right pr-2">Duración</span>
+        )}
       </div>
 
       <div className="mt-1 space-y-0.5">
