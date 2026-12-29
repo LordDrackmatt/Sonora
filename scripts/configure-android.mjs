@@ -2034,7 +2034,10 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             webView.setBackgroundColor(Color.BLACK);
+            webView.getSettings().setJavaScriptEnabled(true);
+            webView.getSettings().setDomStorageEnabled(true);
             webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
             webView.postDelayed(this::ensureNotificationPermission, 450);
         }
     }
