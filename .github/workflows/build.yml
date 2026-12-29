@@ -41,20 +41,32 @@ jobs:
       - name: Add Android platform
         run: npx cap add android
 
+      - name: Ensure signing keystore exists
+        run: |
+          if [ ! -f scripts/sonora-debug.keystore ]; then
+            keytool -genkeypair -v -keystore scripts/sonora-debug.keystore -storetype PKCS12 -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sonora,O=Sonora,C=ES"
+          fi
+
       - name: Configure Android permissions and icons
         run: node scripts/configure-android.mjs
 
       - name: Sync Capacitor Android
         run: npx cap sync android
 
-      - name: Build Android APK
+      - name: Build Android APK (signed release)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
-      - name: Prepare Sonora.apk
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk Sonora.apk
+      - name: Prepare and verify Sonora.apk
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk Sonora.apk
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose Sonora.apk
+          fi
+          ls -lh Sonora.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
