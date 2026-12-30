@@ -8,6 +8,7 @@ import type {
   RadioStation,
   ReleaseType,
   Track,
+  TrackCandidateVersion,
 } from '../types/music';
 import {
   fetchAlbumCatalogNative,
@@ -29,6 +30,7 @@ import {
   resolveNativeDirectAudioUrl,
   resolvePlayableRadioStreamNative,
   searchCatalogNative,
+  searchTrackCandidatesNative,
   type ArtistReleaseHint,
   type ImportedPlaylistPayload,
   type NativeAudioCandidate,
@@ -157,6 +159,39 @@ export async function fetchFullTrackVideoIds(
   }
 
   return resolveFullTrackNative(title, artist, durationSec, album, forceRefresh);
+}
+
+export async function searchTrackCandidates(opts: {
+  title: string;
+  artist: string;
+  album?: string;
+  durationSec?: number;
+  query?: string;
+}): Promise<TrackCandidateVersion[]> {
+  if (hasBackendServer()) {
+    try {
+      const params = new URLSearchParams({
+        title: opts.title,
+        artist: opts.artist,
+      });
+      if (opts.album && opts.album.trim()) params.set('album', opts.album.trim().slice(0, 140));
+      if (opts.durationSec && opts.durationSec > 35) {
+        params.set('durationSec', String(Math.round(opts.durationSec)));
+      }
+      if (opts.query && opts.query.trim()) params.set('query', opts.query.trim().slice(0, 180));
+      const resp = await fetch(apiUrl(`/api/catalog/track-candidates?${params.toString()}`), {
+        signal: AbortSignal.timeout(8500),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as { candidates?: TrackCandidateVersion[] };
+        if (Array.isArray(data.candidates)) return data.candidates;
+      }
+    } catch {
+      // Fall back to native resolver below if native
+    }
+    if (!isNativeApp()) return [];
+  }
+  return searchTrackCandidatesNative(opts);
 }
 
 export function buildTrackStreamUrl(opts: {
