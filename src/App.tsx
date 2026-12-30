@@ -1854,6 +1854,9 @@ export default function App() {
           ? `Añadida a Canciones que te gustan`
           : `Quitada de Canciones que te gustan`,
       );
+      if (nextLiked) {
+        audioEngine.prewarmTracks([track], { front: true, limit: 1, warmStreamsCount: 1 });
+      }
       if (fbUser) void saveTrackToFirestore(fbUser.uid, track, nextLiked);
     },
     [favoriteSet, favoriteRadios, radioStations, handleToggleFavoriteRadio, fbUser, showToast],
@@ -2026,6 +2029,12 @@ export default function App() {
         const savedPl: Playlist = { ...pl, source: 'local' };
         setPlaylists((prev) => (prev.some((p) => p.id === savedPl.id) ? prev : [savedPl, ...prev]));
         showToast(`"${pl.name}" añadida a Tu biblioteca`);
+        const plTracks = savedPl.trackIds
+          .map((tid) => tracksById[tid])
+          .filter((tr): tr is Track => Boolean(tr));
+        if (plTracks.length > 0) {
+          audioEngine.prewarmTracks(plTracks, { front: true, limit: 120, warmStreamsCount: 8 });
+        }
         if (fbUser) {
           void savePlaylistToFirestore(fbUser.uid, savedPl);
           for (const tid of savedPl.trackIds.slice(0, 60)) {
@@ -2192,10 +2201,39 @@ export default function App() {
       if (normalizedPlaylists.length > 0) summaryParts.push(`${normalizedPlaylists.length} listas`);
       if (likedTracks.length > 0) summaryParts.push(`${likedTracks.length} favoritos`);
       if (cleanImportedArtists.length > 0) summaryParts.push(`${cleanImportedArtists.length} artistas`);
-      // Pre-resolve imported songs calmly in background so playback starts much faster
-      const toPrewarm = [...allTracks, ...likedTracks];
+      // Pre-resolve imported songs calmly in background (round-robin across lists so every list starts faster)
+      const trackLookup = new Map<string, Track>();
+      for (const t of allTracks) trackLookup.set(t.id, t);
+      for (const t of likedTracks) trackLookup.set(t.id, t);
+      const listsToInterleave: Track[][] = [];
+      if (likedTracks.length > 0) listsToInterleave.push(likedTracks);
+      for (const pl of normalizedPlaylists) {
+        const plTracks = pl.trackIds
+          .map((id) => trackLookup.get(id))
+          .filter((t): t is Track => Boolean(t));
+        if (plTracks.length > 0) listsToInterleave.push(plTracks);
+      }
+      const seenPrewarm = new Set<string>();
+      const toPrewarm: Track[] = [];
+      const maxLen = listsToInterleave.reduce((m, arr) => Math.max(m, arr.length), 0);
+      for (let i = 0; i < maxLen && toPrewarm.length < 450; i += 1) {
+        for (const arr of listsToInterleave) {
+          const t = arr[i];
+          if (t && !seenPrewarm.has(t.id)) {
+            seenPrewarm.add(t.id);
+            toPrewarm.push(t);
+          }
+        }
+      }
+      for (const t of allTracks) {
+        if (toPrewarm.length >= 450) break;
+        if (!seenPrewarm.has(t.id)) {
+          seenPrewarm.add(t.id);
+          toPrewarm.push(t);
+        }
+      }
       if (toPrewarm.length > 0) {
-        audioEngine.prewarmTracks(toPrewarm, { front: true, limit: 60, warmStreamsCount: 12 });
+        audioEngine.prewarmTracks(toPrewarm, { front: true, limit: 450, warmStreamsCount: 12 });
       }
       showToast(
         `Biblioteca actualizada: ${summaryParts.join(', ') || 'sin cambios'} añadidos.`,
@@ -2565,17 +2603,49 @@ export default function App() {
     if (currentView.type === 'playlist' && activePlaylistTracks.length > 0) {
       audioEngine.prewarmTracks(activePlaylistTracks, {
         front: true,
-        limit: 50,
+        limit: 80,
         warmStreamsCount: 12,
       });
     } else if (currentView.type === 'favorites' && favoriteTracks.length > 0) {
       audioEngine.prewarmTracks(favoriteTracks, {
         front: true,
-        limit: 40,
+        limit: 80,
         warmStreamsCount: 10,
       });
     }
   }, [currentView, activePlaylistTracks, favoriteTracks]);
+
+  // Silently pre-resolve links across all loaded playlists and favorites after initial render/hydration
+  useEffect(() => {
+    if (playlists.length === 0 && favoriteTracks.length === 0) return;
+    const timer = window.setTimeout(() => {
+      const listsToInterleave: Track[][] = [];
+      if (favoriteTracks.length > 0) listsToInterleave.push(favoriteTracks);
+      for (const pl of playlists) {
+        const plTracks = pl.trackIds
+          .map((id) => tracksById[id])
+          .filter((t): t is Track => Boolean(t));
+        if (plTracks.length > 0) listsToInterleave.push(plTracks);
+      }
+      if (listsToInterleave.length === 0) return;
+      const seen = new Set<string>();
+      const ordered: Track[] = [];
+      const maxLen = listsToInterleave.reduce((m, arr) => Math.max(m, arr.length), 0);
+      for (let i = 0; i < maxLen && ordered.length < 450; i += 1) {
+        for (const arr of listsToInterleave) {
+          const t = arr[i];
+          if (t && !seen.has(t.id)) {
+            seen.add(t.id);
+            ordered.push(t);
+          }
+        }
+      }
+      if (ordered.length > 0) {
+        audioEngine.prewarmTracks(ordered, { limit: 450, warmStreamsCount: 10 });
+      }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [playlists, favoriteTracks, tracksById]);
 
   const upcomingContext = useMemo(() => {
     const idx = playbackContext.findIndex((t) => t.id === currentTrackId);
