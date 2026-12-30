@@ -153,3 +153,17 @@ export interface TrackPlaybackError {
   timestamp: number;
 }
 
+export interface TrackCandidateVersion {
+  videoId: string;
+  title: string;
+  channel: string;
+  album?: string;
+  durationSec?: number;
+  score: number;
+  source: 'youtube' | 'youtube_music';
+  thumbnailUrl?: string;
+  isLive?: boolean;
+  isCompilation?: boolean;
+  isReissue?: boolean;
+  isPlayable?: boolean;
+}
