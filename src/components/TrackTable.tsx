@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Trash2,
   User,
 } from 'lucide-react';
@@ -37,6 +38,10 @@ interface TrackTableProps {
   onOpenArtist?: (artistName: string) => void;
   onOpenAlbum?: (albumName: string, artistName?: string, albumId?: string) => void;
   onDownloadTrack?: (track: Track) => void;
+  onChooseVersion?: (track: Track) => void;
+  selectMode?: boolean;
+  selectedIds?: Set<string>;
+  onToggleSelect?: (track: Track) => void;
   trackErrors?: Record<string, TrackPlaybackError>;
   onInspectTrackError?: (err: TrackPlaybackError) => void;
   inlineEntityLinks?: boolean;
@@ -62,6 +67,10 @@ export function TrackTable({
   onOpenArtist,
   onOpenAlbum,
   onDownloadTrack,
+  onChooseVersion,
+  selectMode = false,
+  selectedIds,
+  onToggleSelect,
   trackErrors,
   onInspectTrackError,
   inlineEntityLinks = true,
@@ -226,6 +235,7 @@ export function TrackTable({
         {tracks.map((track, idx) => {
           const isCurrent = track.id === currentTrackId;
           const isLiked = favoriteIds.has(track.id);
+          const isSelected = Boolean(selectedIds?.has(track.id));
           const menuOpen = openMenuIdx === idx;
           const trackError = trackErrors?.[track.id];
 
@@ -234,6 +244,10 @@ export function TrackTable({
               key={`${track.id}-${idx}`}
               ref={isCurrent ? activeRowRef : undefined}
               onClick={() => {
+                if (selectMode && onToggleSelect) {
+                  onToggleSelect(track);
+                  return;
+                }
                 if (isCurrent) onTogglePlay();
                 else onPlayTrack(track, tracks);
               }}
@@ -246,38 +260,63 @@ export function TrackTable({
                 showAlbumColumn
                   ? 'grid-cols-[28px_minmax(0,1fr)_auto] sm:grid-cols-[40px_minmax(0,1.5fr)_minmax(0,1fr)_120px]'
                   : 'grid-cols-[28px_minmax(0,1fr)_auto] sm:grid-cols-[36px_minmax(0,1fr)_110px]'
-              } ${isCurrent ? 'bg-white/10' : 'hover:bg-white/[0.07]'}`}
+              } ${
+                selectMode && isSelected
+                  ? 'bg-[#1db954]/15 ring-1 ring-[#1db954]/40'
+                  : isCurrent
+                    ? 'bg-white/10'
+                    : 'hover:bg-white/[0.07]'
+              }`}
             >
-              {/* Index / Play toggle */}
+              {/* Index / Play toggle / Select checkbox */}
               <div className="flex items-center justify-center">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isCurrent) onTogglePlay();
-                    else onPlayTrack(track, tracks);
-                  }}
-                  aria-label={isCurrent && isPlaying ? `Pausar ${track.title}` : `Reproducir ${track.title}`}
-                  className="w-8 h-8 flex items-center justify-center rounded text-zinc-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1db954]"
-                >
-                  {isCurrent && isPlaying ? (
-                    <>
-                      <span className="group-hover:hidden flex items-end gap-[2px] h-3.5" aria-hidden="true">
-                        <span className="w-[3px] bg-[#1db954] h-3" />
-                        <span className="w-[3px] bg-[#1db954] h-1.5" />
-                        <span className="w-[3px] bg-[#1db954] h-3.5" />
-                      </span>
-                      <Pause className="w-4 h-4 hidden group-hover:block text-[#1db954] fill-[#1db954]" />
-                    </>
-                  ) : (
-                    <>
-                      <span className={`group-hover:hidden text-xs font-mono-tabular ${isCurrent ? 'text-[#1db954] font-semibold' : 'text-zinc-400'}`}>
-                        {idx + 1}
-                      </span>
-                      <Play className="w-4 h-4 hidden group-hover:block text-white fill-white" />
-                    </>
-                  )}
-                </button>
+                {selectMode && onToggleSelect ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSelect(track);
+                    }}
+                    aria-label={isSelected ? `Deseleccionar ${track.title}` : `Seleccionar ${track.title}`}
+                    aria-pressed={isSelected}
+                    className={`w-5 h-5 rounded flex items-center justify-center border transition-colors ${
+                      isSelected
+                        ? 'bg-[#1db954] border-[#1db954] text-black'
+                        : 'border-zinc-500 hover:border-white bg-black/30'
+                    }`}
+                  >
+                    {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isCurrent) onTogglePlay();
+                      else onPlayTrack(track, tracks);
+                    }}
+                    aria-label={isCurrent && isPlaying ? `Pausar ${track.title}` : `Reproducir ${track.title}`}
+                    className="w-8 h-8 flex items-center justify-center rounded text-zinc-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1db954]"
+                  >
+                    {isCurrent && isPlaying ? (
+                      <>
+                        <span className="group-hover:hidden flex items-end gap-[2px] h-3.5" aria-hidden="true">
+                          <span className="w-[3px] bg-[#1db954] h-3" />
+                          <span className="w-[3px] bg-[#1db954] h-1.5" />
+                          <span className="w-[3px] bg-[#1db954] h-3.5" />
+                        </span>
+                        <Pause className="w-4 h-4 hidden group-hover:block text-[#1db954] fill-[#1db954]" />
+                      </>
+                    ) : (
+                      <>
+                        <span className={`group-hover:hidden text-xs font-mono-tabular ${isCurrent ? 'text-[#1db954] font-semibold' : 'text-zinc-400'}`}>
+                          {idx + 1}
+                        </span>
+                        <Play className="w-4 h-4 hidden group-hover:block text-white fill-white" />
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
               {/* Cover + Title + Artist */}
@@ -293,6 +332,10 @@ export function TrackTable({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (selectMode && onToggleSelect) {
+                        onToggleSelect(track);
+                        return;
+                      }
                       if (isCurrent) onTogglePlay();
                       else onPlayTrack(track, tracks);
                     }}
@@ -486,6 +529,20 @@ export function TrackTable({
                         >
                           <Disc3 className="w-4 h-4 text-zinc-400" />
                           <span>Ir al álbum</span>
+                        </button>
+                      )}
+
+                      {onChooseVersion && track.source !== 'radio' && track.source !== 'podcast' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChooseVersion(track);
+                            setOpenMenuIdx(null);
+                          }}
+                          className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-white/10 text-left border-t border-white/10"
+                        >
+                          <RefreshCw className="w-4 h-4 text-sky-400" />
+                          <span>Cambiar versión / Volver a buscar</span>
                         </button>
                       )}
 
