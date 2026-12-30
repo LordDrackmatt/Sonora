@@ -2459,7 +2459,21 @@ class SonoraAudioEngine {
         this.prewarmDoneKeys.add(key);
         continue;
       }
-      if (this.prewarmQueuedKeys.has(key)) continue;
+      if (this.prewarmQueuedKeys.has(key)) {
+        if (opts?.front) {
+          const existingIdx = this.prewarmQueue.findIndex(
+            (q) => this.getFullTrackCacheKey(q.track) === key,
+          );
+          if (existingIdx > 0) {
+            const [existing] = this.prewarmQueue.splice(existingIdx, 1);
+            if (wantStream) existing.warmStream = true;
+            this.prewarmQueue.unshift(existing);
+          } else if (existingIdx === 0 && wantStream) {
+            this.prewarmQueue[0].warmStream = true;
+          }
+        }
+        continue;
+      }
       if (this.prewarmDoneKeys.has(key) && !wantStream) continue;
 
       this.prewarmQueuedKeys.add(key);
@@ -2472,8 +2486,9 @@ class SonoraAudioEngine {
     } else {
       this.prewarmQueue.push(...items);
     }
-    if (this.prewarmQueue.length > 160) {
-      const dropped = this.prewarmQueue.splice(160);
+    const MAX_QUEUE = 500;
+    if (this.prewarmQueue.length > MAX_QUEUE) {
+      const dropped = this.prewarmQueue.splice(MAX_QUEUE);
       for (const d of dropped) {
         this.prewarmQueuedKeys.delete(this.getFullTrackCacheKey(d.track));
       }
@@ -2525,7 +2540,7 @@ class SonoraAudioEngine {
           window.setTimeout(() => {
             this.prewarmActiveWorkers = Math.max(0, this.prewarmActiveWorkers - 1);
             this.pumpPrewarmQueue();
-          }, 250);
+          }, 220);
         }
       })();
     }
