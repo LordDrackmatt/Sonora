@@ -87,6 +87,7 @@ import type {
   ReleaseType,
   RepeatMode,
   Track,
+  TrackCandidateVersion,
   TrackPlaybackError,
   ViewMode,
 } from './types/music';
@@ -121,6 +122,7 @@ import {
   type TrackSortDirection,
   type TrackSortField,
 } from './components/TrackTable';
+import { VersionPickerModal } from './components/VersionPickerModal';
 
 const LOCAL_STORAGE_KEY = 'sonora_library_v2';
 
@@ -704,6 +706,7 @@ export default function App() {
   const [trackErrors, setTrackErrors] = useState<Record<string, TrackPlaybackError>>({});
   const [selectedTrackError, setSelectedTrackError] = useState<TrackPlaybackError | null>(null);
   const [copiedErrorMode, setCopiedErrorMode] = useState<'single' | 'all' | null>(null);
+  const [versionPickerTrack, setVersionPickerTrack] = useState<Track | null>(null);
   const consecutiveErrorsRef = useRef(0);
   const isAutoSkippingRef = useRef(false);
   const autoSkipTimerRef = useRef<number | null>(null);
@@ -2125,6 +2128,49 @@ export default function App() {
       }
     },
     [showToast],
+  );
+
+  const handleSelectTrackVersion = useCallback(
+    (track: Track, chosen: TrackCandidateVersion, backups: string[]) => {
+      audioEngine.overrideResolvedTrack(track, chosen.videoId, backups);
+      setTrackErrors((prev) => {
+        if (!prev[track.id]) return prev;
+        const next = { ...prev };
+        delete next[track.id];
+        return next;
+      });
+      setVersionPickerTrack(null);
+      showToast(`Versión guardada: ${chosen.title}`);
+      const ctx = playbackContext.some((t) => t.id === track.id)
+        ? playbackContext
+        : [track];
+      playTrackNow(track, ctx);
+    },
+    [playbackContext, playTrackNow, showToast],
+  );
+
+  const handleAutoResearchTrack = useCallback(
+    async (track: Track) => {
+      showToast(`Volviendo a buscar «${track.title}»...`);
+      const res = await audioEngine.researchTracks([track]);
+      if (res.updated > 0) {
+        setTrackErrors((prev) => {
+          if (!prev[track.id]) return prev;
+          const next = { ...prev };
+          delete next[track.id];
+          return next;
+        });
+        setVersionPickerTrack(null);
+        showToast(`Enlace actualizado para «${track.title}»`);
+        const ctx = playbackContext.some((t) => t.id === track.id)
+          ? playbackContext
+          : [track];
+        playTrackNow(track, ctx);
+      } else {
+        showToast(`No se encontró una nueva versión para «${track.title}»`);
+      }
+    },
+    [playbackContext, playTrackNow, showToast],
   );
 
   const handleImportComplete = useCallback(
@@ -4630,6 +4676,7 @@ export default function App() {
                           onOpenArtist={(name) => void openArtist(name)}
                           onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
                           onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                          onChooseVersion={(t) => setVersionPickerTrack(t)}
                           trackErrors={trackErrors}
                           onInspectTrackError={(err) => setSelectedTrackError(err)}
                           showAlbumColumn={false}
@@ -4737,6 +4784,7 @@ export default function App() {
                         onOpenArtist={(name) => void openArtist(name)}
                         onOpenAlbum={(name, artistHint, aid) => void openAlbum(name, artistHint, aid)}
                         onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                        onChooseVersion={(t) => setVersionPickerTrack(t)}
                         trackErrors={trackErrors}
                         onInspectTrackError={(err) => setSelectedTrackError(err)}
                       />
@@ -4865,6 +4913,7 @@ export default function App() {
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
                   onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                  onChooseVersion={(t) => setVersionPickerTrack(t)}
                   trackErrors={trackErrors}
                   onInspectTrackError={(err) => setSelectedTrackError(err)}
                   emptyMessage="Aún no tienes canciones guardadas. Pulsa + en cualquier canción o importa tus favoritos."
@@ -5057,6 +5106,7 @@ export default function App() {
                   onOpenArtist={openArtist}
                   onOpenAlbum={openAlbum}
                   onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                  onChooseVersion={(t) => setVersionPickerTrack(t)}
                   trackErrors={trackErrors}
                   onInspectTrackError={(err) => setSelectedTrackError(err)}
                   emptyMessage="Esta playlist está vacía."
@@ -5188,6 +5238,7 @@ export default function App() {
                             void openAlbum(name, artistHint || artistName, aid)
                           }
                           onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                          onChooseVersion={(t) => setVersionPickerTrack(t)}
                           trackErrors={trackErrors}
                           onInspectTrackError={(err) => setSelectedTrackError(err)}
                         />
@@ -5455,6 +5506,7 @@ export default function App() {
                           void openAlbum(name, artistHint || album?.artist, aid || currentView.albumId)
                         }
                         onDownloadTrack={(t) => void handleDownloadTrack(t)}
+                        onChooseVersion={(t) => setVersionPickerTrack(t)}
                         trackErrors={trackErrors}
                         onInspectTrackError={(err) => setSelectedTrackError(err)}
                       />
@@ -6301,6 +6353,14 @@ export default function App() {
           onSave={handleSavePlaylistModal}
         />
       )}
+
+      {/* Version Picker / Re-search Modal */}
+      <VersionPickerModal
+        track={versionPickerTrack}
+        onClose={() => setVersionPickerTrack(null)}
+        onSelectVersion={handleSelectTrackVersion}
+        onAutoResearch={handleAutoResearchTrack}
+      />
 
       {/* GitHub ZIP Export Modal */}
       {githubZipModalOpen && (
