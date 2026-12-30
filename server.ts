@@ -4065,12 +4065,12 @@ app.get('/api/catalog/full-track', async (req, res) => {
   const LIVE_CHANNEL_RE =
     /\b(npr\s+music|tiny\s+desk|kexp|rock\s+in\s+rio|rock\s+am\s+ring|primavera\s+sound|resurrection\s+fest|hellfest|wacken|glastonbury|coachella|lollapalooza|mad\s+cool|azkena|vina\s+rock|download\s+festival|vina\s+del\s+mar|vevo\s+live|live\s+sessions?|live\s+at|concierto|festival|bootleg|soundboard)\b/i;
   const ALT_BAD_RE = isClassicalOrEnsemble
-    ? /\b(karaoke|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|reddit)\b/i
-    : /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
+    ? /\b(karaoke|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|maqueta|snippet|preview|teaser|phonk|bass\s+boosted|reddit)\b/i
+    : /\b(karaoke|instrumental|cover|covers|ai\s+cover|drum\s+cover|guitar\s+cover|bass\s+cover|vocal\s+cover|piano\s+cover|acoustic\s+cover|flute\s+cover|violin\s+cover|ukulele\s+cover|organ\s+cover|piano\s+version|guitar\s+version|piano\s+tutorial|tributo|tribute|reaction|reaccion|tutorial|lesson|chords|tabs|ringtone|tono|midi|mid|general\s+midi|8-?\s*bit|16-?\s*bit|chiptune|chip\s+tune|musescore|timidity|fluidsynth|soundfont|lilypond|synthesia|music\s*box|caja\s+de\s+musica|polyphonic|famitracker|nintendo|gameboy|snes|nes|sega|kar|cdg|backing\s+track|play\s*along|minus\s+one|stems|multitrack|isolated|sequencer|synthesized|electronic\s+rendering|kalimba|kazoo|keytar|lullaby|cuna|doomer|vaporwave|daycore|lofi|lo\s+fi|16d|8d|432\s*hz|earrape|nightcore|slowed|sped\s*up|speed\s*up|pitch|reverb|tiktok|tik\s+tok|acapella|a\s+capella|vocals?\s+only|demo|maqueta|snippet|preview|teaser|phonk|bass\s+boosted|orchestral|symphonic|reddit)\b/i;
   const COMPILATION_ALBUM_RE =
-    /\b(greatest\s+hits|best\s+of|anthology|antologia|essential|esencial|ultimate\s+collection|complete\s+collection|platinum\s+collection|gold\s+collection|coleccion|grandes\s+exitos|grandes\s+canciones|exitos\s+y\s+fracasos|lo\s+mejor(?:\s+de)?|recopilatorio|imprescindibles|resumen|basicos|discografia|box\s+set|serie\s+oro|decades\s+of|hits\s+of|episodio\s+(?:1|2|i|ii)[ºª°]?|rarezas|rarities|b-?sides|deep\s+cuts|soundtrack|bso|ost|clasicos|anniversarivm|fitografia|jauria\s+de\s+perros\s+verdes|coces\s+al\s+aire|ni\s+presunto\s+ni\s+confeso)\b/i;
+    /\b(greatest\s+hits|best\s+of|the\s+best\s+oz|stay\s+oz|love\s+and\s+oz|celtic\s+land|rare\s+zds|anthology|antologia|essential|esencial|ultimate\s+collection|complete\s+collection|platinum\s+collection|gold\s+collection|coleccion|grandes\s+exitos|grandes\s+canciones|exitos\s+y\s+fracasos|lo\s+mejor(?:\s+de)?|recopilatorio|imprescindibles|resumen|basicos|discografia|box\s+set|serie\s+oro|decades\s+of|hits\s+of|episodio\s+(?:1|2|i|ii)[ºª°]?|rarezas|rarities|b-?sides|deep\s+cuts|soundtrack|bso|ost|clasicos|anniversarivm|fitografia|folktergeist|diabulus\s+in\s+opera|finisterra\s+opera\s+rock|a\s+costa\s+da\s+morte|madrid\s+las\s+ventas|barakaldo|jauria\s+de\s+perros\s+verdes|coces\s+al\s+aire|ni\s+presunto\s+ni\s+confeso)\b/i;
   const REISSUE_OR_REMASTER_RE =
-    /\b(remaster(?:ed|izado|izada|ing)?|reeditado|reeditada|reedicion|reissue|re-?recorded|regrabado|regrabada|regrabacion|nueva\s+mezcla|new\s+mix|nueva\s+version|version\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:remaster|mix|remix|version|edition|reedicion)|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special\s+edition|edicion\s+especial|anniversary(?:\s+edition)?|aniversario|collector'?s(?:\s+edition)?|legacy\s+edition|super\s+deluxe|bonus\s+tracks?)\b/i;
+    /\b(remaster(?:ed|izado|izada|ing)?|reeditado|reeditada|reedicion|reissue|re-?recorded|re-?recording|regrabado|regrabada|regrabacion|nueva\s+mezcla|new\s+mix|nueva\s+version|version\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:remaster|mix|remix|version|edition|reedicion)|deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special\s+edition|edicion\s+especial|anniversary(?:\s+edition)?|aniversario|collector'?s(?:\s+edition)?|legacy\s+edition|super\s+deluxe|bonus\s+tracks?)\b/i;
   const wantCompilation = COMPILATION_ALBUM_RE.test(normWantRaw);
   // Never disable the reissue/2004 penalty just because Deezer/Spotify baked "(Versión 2004)"
   // into the track title of an original album (e.g. Extremoduro - Dónde Están Mis Amigos).
@@ -4264,7 +4264,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
       score -= 75;
     }
     if (candIsReissue && !wantReissue) {
-      score -= 45;
+      score -= 95;
     }
 
     if (cand.durationSec) {
@@ -4276,6 +4276,7 @@ app.get('/api/catalog/full-track', async (req, res) => {
         if (diff <= 5) score += 44;
         else if (diff <= 10) score += 26;
         else if (diff <= 18) score += 4;
+        else if (diff <= 30) score -= 25;
         else score -= 110;
       } else if (cand.durationSec > 90 && cand.durationSec < maxDefaultDur) {
         score += 10;
@@ -4550,6 +4551,296 @@ app.get('/api/catalog/full-track', async (req, res) => {
     res.json(payload);
   } catch {
     res.json({ videoIds: [] });
+  }
+});
+
+// Return ranked candidate versions (with metadata) so the user can manually choose a version
+app.get('/api/catalog/track-candidates', async (req, res) => {
+  const rawTitle = typeof req.query['title'] === 'string' ? req.query['title'].trim().slice(0, 160) : '';
+  const rawArtist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim().slice(0, 160) : '';
+  const rawAlbum = typeof req.query['album'] === 'string' ? req.query['album'].trim().slice(0, 160) : '';
+  const customQuery = typeof req.query['query'] === 'string' ? req.query['query'].trim().slice(0, 180) : '';
+  const durationSecRaw = Number(req.query['durationSec'] || 0);
+  const expectedDuration = Number.isFinite(durationSecRaw) && durationSecRaw > 35 ? durationSecRaw : 0;
+
+  if (!rawTitle && !customQuery) {
+    res.status(400).json({ error: 'Título o búsqueda requerida' });
+    return;
+  }
+
+  const cleanRawTitle = rawTitle.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+  const cleanRawArtist = rawArtist.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+  const cleanRawAlbum = rawAlbum.replace(/[\u00a0\u2000-\u200b]+/g, ' ').trim();
+  const primaryArtist = cleanRawArtist.split(/,|\bfeat\.?\b|\bft\.?\b|\s&\s|\s;\s/i)[0]?.trim() || cleanRawArtist;
+  const cleanTitle = cleanLyricsTrackTitle(cleanRawTitle) || cleanRawTitle;
+  const cleanAlbum = cleanExpectedServerAlbum(cleanRawAlbum);
+  const targetAlbumNorm = normalizeMatchKey(cleanAlbum);
+  const targetTitleNorm = normalizeMatchKey(cleanTitle);
+  const targetArtistNorm = normalizeMatchKey(primaryArtist);
+
+  const LIVE_RE =
+    /\b(live|directo|en\s+directo|en\s+vivo|concierto|in\s+concert|unplugged|tiny\s+desk|acustico|acustica|acoustic|folktergeist|diabulus\s+in\s+opera|madrid\s+las\s+ventas|barakaldo)\b/i;
+  const COMP_RE =
+    /\b(greatest\s+hits|best\s+of|the\s+best\s+oz|stay\s+oz|love\s+and\s+oz|celtic\s+land|rare\s+zds|anthology|antologia|essential|esencial|coleccion|grandes\s+exitos|exitos\s+y\s+fracasos|lo\s+mejor(?:\s+de)?|recopilatorio|imprescindibles|episodio\s+(?:1|2|i|ii)[ºª°]?|rarezas|rarities|fitografia|jauria\s+de\s+perros\s+verdes|coces\s+al\s+aire)\b/i;
+  const REISSUE_RE =
+    /\b(remaster(?:ed|izado|izada)?|reeditado|reeditada|reedicion|reissue|re-?recorded|regrabado|regrabada|nueva\s+version|version\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s+(?:remaster|mix|version|edition|reedicion)|deluxe|edicion\s+especial|aniversario|anniversary|finisterra\s+opera\s+rock)\b/i;
+
+  const baseQuery = customQuery || (primaryArtist ? `${primaryArtist} ${cleanTitle}` : cleanTitle);
+  const queries = customQuery
+    ? [customQuery]
+    : Array.from(
+        new Set(
+          [
+            cleanAlbum ? `${baseQuery} ${cleanAlbum}` : '',
+            baseQuery,
+          ].filter(Boolean),
+        ),
+      );
+
+  const byId = new Map<
+    string,
+    {
+      videoId: string;
+      title: string;
+      channel: string;
+      album?: string;
+      durationSec?: number;
+      score: number;
+      source: 'youtube' | 'youtube_music';
+      thumbnailUrl: string;
+      isLive: boolean;
+      isCompilation: boolean;
+      isReissue: boolean;
+      isPlayable?: boolean;
+    }
+  >();
+
+  const scoreItem = (item: {
+    title: string;
+    channel: string;
+    album?: string;
+    durationSec?: number;
+    source: 'youtube' | 'youtube_music';
+    isLive: boolean;
+    isCompilation: boolean;
+    isReissue: boolean;
+  }): number => {
+    let score = item.source === 'youtube_music' ? 25 : 10;
+    const nt = normalizeMatchKey(cleanLyricsTrackTitle(item.title) || item.title);
+    const nc = normalizeMatchKey(item.channel || '');
+    const na = normalizeMatchKey(cleanLyricsTrackTitle(item.album || '') || item.album || '');
+    if (targetTitleNorm && nt === targetTitleNorm) score += 50;
+    else if (targetTitleNorm && nt.includes(targetTitleNorm)) score += 30;
+    if (targetArtistNorm && (nc.includes(targetArtistNorm) || nt.includes(targetArtistNorm))) score += 40;
+    if (nc.endsWith('topic')) score += 45;
+    if (targetAlbumNorm && ((na && (na === targetAlbumNorm || na.includes(targetAlbumNorm))) || nt.includes(targetAlbumNorm))) {
+      score += item.isReissue ? 20 : 80;
+    }
+    if (item.isLive) score -= 90;
+    if (item.isCompilation) score -= 60;
+    if (item.isReissue) score -= 50;
+    if (expectedDuration > 45 && item.durationSec) {
+      const diff = Math.abs(item.durationSec - expectedDuration);
+      if (diff <= 5) score += 35;
+      else if (diff <= 12) score += 18;
+      else if (diff <= 22) score += 4;
+      else score -= 35;
+    }
+    return score;
+  };
+
+  try {
+    for (const q of queries) {
+      try {
+        const ytmResp = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Origin: 'https://music.youtube.com',
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: 'WEB_REMIX',
+                clientVersion: '1.20241118.01.00',
+                hl: 'es',
+                gl: 'ES',
+              },
+            },
+            query: q,
+            params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+          }),
+          signal: AbortSignal.timeout(3500),
+        });
+        if (ytmResp.ok) {
+          const ytmJson = (await ytmResp.json()) as {
+            contents?: {
+              tabbedSearchResultsRenderer?: {
+                tabs?: Array<{
+                  tabRenderer?: {
+                    content?: {
+                      sectionListRenderer?: {
+                        contents?: Array<{
+                          musicShelfRenderer?: {
+                            contents?: Array<{
+                              musicResponsiveListItemRenderer?: {
+                                playlistItemData?: { videoId?: string };
+                                flexColumns?: Array<{
+                                  musicResponsiveListItemFlexColumnRenderer?: {
+                                    text?: { runs?: Array<{ text?: string }> };
+                                  };
+                                }>;
+                              };
+                            }>;
+                          };
+                        }>;
+                      };
+                    };
+                  };
+                }>;
+              };
+            };
+          };
+          const sections =
+            ytmJson.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+              ?.sectionListRenderer?.contents ?? [];
+          const shelfItems = sections.flatMap((s) => s.musicShelfRenderer?.contents ?? []);
+          for (const entry of shelfItems.slice(0, 10)) {
+            const r = entry.musicResponsiveListItemRenderer;
+            const vid = r?.playlistItemData?.videoId;
+            if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || byId.has(vid)) continue;
+            const flex = r?.flexColumns ?? [];
+            const title = (flex[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
+              .map((x) => x.text || '')
+              .join('');
+            const metaParts = (flex[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs ?? [])
+              .map((x) => x.text || '')
+              .join('')
+              .split('•')
+              .map((p) => p.trim());
+            const channel = metaParts[0] || '';
+            const durText = metaParts.find((p) => /^\d+(?::\d{2}){1,2}$/.test(p));
+            const albumPart =
+              metaParts.length >= 2 &&
+              metaParts[1] &&
+              metaParts[1] !== durText &&
+              !/reproducciones|views/i.test(metaParts[1])
+                ? metaParts[1]
+                : '';
+            const durationSec = parseDurationTextToSec(durText);
+            const hay = normalizeClassificationText(`${title} ${channel} ${albumPart}`);
+            const isLive = LIVE_RE.test(hay);
+            const isCompilation = COMP_RE.test(hay);
+            const isReissue = REISSUE_RE.test(hay);
+            const cand = {
+              videoId: vid,
+              title,
+              channel,
+              album: albumPart || undefined,
+              durationSec,
+              source: 'youtube_music' as const,
+              thumbnailUrl: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+              isLive,
+              isCompilation,
+              isReissue,
+            };
+            byId.set(vid, { ...cand, score: scoreItem(cand) });
+          }
+        }
+      } catch {
+        // Continue to HTML fallback
+      }
+    }
+
+    try {
+      const ytHtml = await fetch(
+        `https://www.youtube.com/results?search_query=${encodeURIComponent(baseQuery)}`,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept-Language': 'es-ES,es;q=0.9',
+          },
+          signal: AbortSignal.timeout(3500),
+        },
+      ).then((r) => (r.ok ? r.text() : ''));
+      const dataMatch = ytHtml.match(/var ytInitialData = (\{.+?\});<\/script>/);
+      if (dataMatch?.[1]) {
+        const parsed = JSON.parse(dataMatch[1]) as {
+          contents?: {
+            twoColumnSearchResultsRenderer?: {
+              primaryContents?: {
+                sectionListRenderer?: {
+                  contents?: Array<{
+                    itemSectionRenderer?: {
+                      contents?: Array<{
+                        videoRenderer?: {
+                          videoId?: string;
+                          title?: { runs?: Array<{ text?: string }> };
+                          ownerText?: { runs?: Array<{ text?: string }> };
+                          lengthText?: { simpleText?: string };
+                        };
+                      }>;
+                    };
+                  }>;
+                };
+              };
+            };
+          };
+        };
+        const items =
+          parsed.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
+            ?.contents?.[0]?.itemSectionRenderer?.contents ?? [];
+        for (const entry of items.slice(0, 10)) {
+          const v = entry.videoRenderer;
+          const vid = v?.videoId;
+          if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || byId.has(vid)) continue;
+          const title = (v.title?.runs ?? []).map((x) => x.text || '').join('');
+          const channel = (v.ownerText?.runs ?? []).map((x) => x.text || '').join('');
+          const durationSec = parseDurationTextToSec(v.lengthText?.simpleText);
+          if (durationSec && durationSec > 1200 && (!expectedDuration || expectedDuration < 600)) {
+            continue;
+          }
+          const hay = normalizeClassificationText(`${title} ${channel}`);
+          const isLive = LIVE_RE.test(hay);
+          const isCompilation = COMP_RE.test(hay);
+          const isReissue = REISSUE_RE.test(hay);
+          const cand = {
+            videoId: vid,
+            title,
+            channel,
+            durationSec,
+            source: 'youtube' as const,
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+            isLive,
+            isCompilation,
+            isReissue,
+          };
+          byId.set(vid, { ...cand, score: scoreItem(cand) });
+        }
+      }
+    } catch {
+      // Return YTM candidates only
+    }
+
+    const ranked = Array.from(byId.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 12);
+
+    const flags = await Promise.all(
+      ranked.map((c) => isYouTubeEmbedPlayable(c.videoId).catch(() => true)),
+    );
+    const enriched = ranked.map((c, idx) => ({ ...c, isPlayable: flags[idx] }));
+    enriched.sort((a, b) => {
+      if (Boolean(a.isPlayable) !== Boolean(b.isPlayable)) return a.isPlayable ? -1 : 1;
+      return b.score - a.score;
+    });
+
+    res.json({ candidates: enriched });
+  } catch {
+    res.json({ candidates: [] });
   }
 });
 
