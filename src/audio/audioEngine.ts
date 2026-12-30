@@ -2546,6 +2546,71 @@ class SonoraAudioEngine {
     }
   }
 
+  public clearCachedTrack(track: Track): void {
+    if (!track) return;
+    this.ensurePersistentTrackCacheLoaded();
+    const key = this.getFullTrackCacheKey(track);
+    this.fullTrackCache.delete(key);
+    this.persistentTrackCacheMeta.delete(key);
+    this.prefetchedNativeCandidates.delete(key);
+    this.prefetchedStreamMap.delete(key);
+    this.prewarmDoneKeys.delete(key);
+    this.prewarmQueuedKeys.delete(key);
+    this.prewarmQueue = this.prewarmQueue.filter(
+      (q) => this.getFullTrackCacheKey(q.track) !== key,
+    );
+    this.removePersistentDirectUrl(key);
+    this.schedulePersistTrackCache();
+  }
+
+  public overrideResolvedTrack(track: Track, videoId: string, backupIds: string[] = []): void {
+    if (!track || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
+    this.clearCachedTrack(track);
+    const key = this.getFullTrackCacheKey(track);
+    const uniqueIds = Array.from(
+      new Set([videoId, ...backupIds.filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))]),
+    ).slice(0, 5);
+    this.fullTrackCache.set(key, uniqueIds);
+    this.persistentTrackCacheMeta.set(key, Date.now());
+    this.prewarmDoneKeys.add(key);
+    this.schedulePersistTrackCache();
+  }
+
+  public async researchTracks(
+    tracks: Track[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{ updated: number; failed: number }> {
+    const valid = tracks.filter(
+      (t) => t && t.title && t.source !== 'catalog' && t.source !== 'radio' && t.source !== 'podcast',
+    );
+    if (valid.length === 0) return { updated: 0, failed: 0 };
+    for (const t of valid) {
+      this.clearCachedTrack(t);
+    }
+    let done = 0;
+    let updated = 0;
+    let failed = 0;
+    let idx = 0;
+    const workers = Math.min(2, valid.length);
+    const runWorker = async () => {
+      while (idx < valid.length) {
+        const current = valid[idx];
+        idx += 1;
+        try {
+          const ids = await this.resolveFullTrackIds(current, true);
+          if (ids.length > 0) updated += 1;
+          else failed += 1;
+        } catch {
+          failed += 1;
+        }
+        done += 1;
+        onProgress?.(done, valid.length);
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    return { updated, failed };
+  }
+
   private startYouTubePlayback(
     videoIds: string[],
     player: YTPlayerInstance,
