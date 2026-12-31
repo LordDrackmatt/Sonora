@@ -958,6 +958,7 @@ export default function App() {
         updatedAt: Date.now(),
       };
       window.localStorage.setItem(PLAYBACK_SESSION_KEY, JSON.stringify(payload));
+      audioEngine.saveLastTrackToNative(snap.currentTrack, payload.positionSec, payload.durationSec);
       lastSessionSaveRef.current = Date.now();
     } catch {
       // Ignore storage quota errors
@@ -1569,8 +1570,19 @@ export default function App() {
         showToast(msg);
       },
       (action) => {
-        if (action === 'play') setIsPlaying(true);
-        else if (action === 'pause') setIsPlaying(false);
+        if (action === 'play') {
+          if (!audioEngine.isNativePlaybackActive()) {
+            const s = mediaControlsRef.current;
+            if (s.currentTrack) {
+              if (audioEngine.hasLoadedTrack(s.currentTrack.id)) {
+                audioEngine.resume(s.currentTrack, s.positionSec);
+              } else {
+                void audioEngine.playTrack(s.currentTrack, s.positionSec);
+              }
+            }
+          }
+          setIsPlaying(true);
+        } else if (action === 'pause') setIsPlaying(false);
         else if (action === 'next') handleNextTrack();
         else if (action === 'prev') handlePrevTrack();
       },
