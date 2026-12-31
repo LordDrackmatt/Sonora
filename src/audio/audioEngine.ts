@@ -63,6 +63,17 @@ interface SonoraMediaCapPlugin {
   setVolume(options: { volume: number; muted: boolean }): Promise<void>;
   stopNativeAudio(): Promise<void>;
   getState(): Promise<SonoraMediaStatePayload>;
+  saveLastTrack(options: {
+    url: string;
+    userAgent: string;
+    title: string;
+    artist: string;
+    album: string;
+    trackId: string;
+    durationSec: number;
+    positionSec: number;
+    isLive: boolean;
+  }): Promise<void>;
   setPlaybackState(options: { playing: boolean; title: string; artist: string }): Promise<void>;
   addListener(
     eventName: 'mediaEvent',
@@ -331,6 +342,17 @@ class SonoraAudioEngine {
     setVolume?: (volume: number, muted: boolean) => void;
     stopNativeAudio?: () => void;
     getState?: () => string;
+    saveLastTrack?: (
+      url: string,
+      userAgent: string,
+      title: string,
+      artist: string,
+      album: string,
+      trackId: string,
+      durationSec: number,
+      positionSec: number,
+      isLive: boolean,
+    ) => void;
     setPlaybackState?: (p: boolean, title: string, artist: string) => void;
   } | null {
     if (typeof window === 'undefined') return null;
@@ -363,6 +385,17 @@ class SonoraAudioEngine {
             setVolume?: (volume: number, muted: boolean) => void;
             stopNativeAudio?: () => void;
             getState?: () => string;
+            saveLastTrack?: (
+              url: string,
+              userAgent: string,
+              title: string,
+              artist: string,
+              album: string,
+              trackId: string,
+              durationSec: number,
+              positionSec: number,
+              isLive: boolean,
+            ) => void;
             setPlaybackState?: (p: boolean, title: string, artist: string) => void;
           };
         }
@@ -570,6 +603,55 @@ class SonoraAudioEngine {
     }
     if (isNativeApp() && SonoraMediaCap) {
       void SonoraMediaCap.clearNextTrack().catch(() => {});
+    }
+  }
+
+  public saveLastTrackToNative(
+    track: Track | null | undefined,
+    positionSec: number,
+    durationSec: number,
+    streamUrl = '',
+    userAgent = '',
+  ): void {
+    if (!track || !this.isAndroidNative()) return;
+    const cleanUrl = streamUrl && !streamUrl.startsWith('data:audio/') ? streamUrl : '';
+    const title = track.title || 'Sonora';
+    const artist = track.artist || '';
+    const album = track.album || '';
+    const trackId = track.id || '';
+    const dur = track.isLive ? 0 : Math.max(0, Number.isFinite(durationSec) ? durationSec : Math.round(track.durationMs / 1000));
+    const pos = track.isLive ? 0 : Math.max(0, Number.isFinite(positionSec) ? positionSec : 0);
+    const isLive = Boolean(track.isLive);
+
+    const bridge = this.getNativeBridge();
+    if (bridge?.saveLastTrack) {
+      bridge.saveLastTrack(cleanUrl, userAgent, title, artist, album, trackId, dur, pos, isLive);
+      return;
+    }
+    if (isNativeApp() && SonoraMediaCap) {
+      void SonoraMediaCap.saveLastTrack({
+        url: cleanUrl,
+        userAgent,
+        title,
+        artist,
+        album,
+        trackId,
+        durationSec: dur,
+        positionSec: pos,
+        isLive,
+      }).catch(() => {});
+    }
+  }
+
+  public isNativePlaybackActive(): boolean {
+    if (!this.isAndroidNative()) return false;
+    try {
+      const raw = this.getNativeBridge()?.getState?.();
+      if (!raw) return this.usingNativeService;
+      const st = JSON.parse(raw) as SonoraMediaStatePayload;
+      return Boolean(st.nativeActive && st.playing);
+    } catch {
+      return this.usingNativeService;
     }
   }
 
@@ -2701,6 +2783,15 @@ class SonoraAudioEngine {
         this.synthAnchorMs = performance.now();
         this.synthAnchorPosSec = Math.max(0, startSec);
         this.startClockLoop();
+      }
+      if (!loopSynth && streamUrl && !streamUrl.startsWith('data:audio/')) {
+        this.saveLastTrackToNative(
+          track,
+          track.isLive ? 0 : Math.max(0, startSec),
+          this.durationSec,
+          streamUrl,
+          userAgent,
+        );
       }
       this.startNativePollTimer();
       return true;
