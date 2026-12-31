@@ -19,6 +19,7 @@ if (fs.existsSync(manifestPath)) {
     'android.permission.FOREGROUND_SERVICE',
     'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
     'android.permission.POST_NOTIFICATIONS',
+    'android.permission.BLUETOOTH_CONNECT',
   ];
   for (const perm of permissions) {
     if (!manifest.includes(perm)) {
@@ -27,6 +28,12 @@ if (fs.existsSync(manifestPath)) {
         `    <uses-permission android:name="${perm}" />\n\n    <application`,
       );
     }
+  }
+  if (!manifest.includes('android.permission.BLUETOOTH"')) {
+    manifest = manifest.replace(
+      '<application',
+      `    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />\n\n    <application`,
+    );
   }
   // Remove REQUEST_IGNORE_BATTERY_OPTIMIZATIONS if present (avoids Play Protect warnings and respects app close)
   manifest = manifest.replace(
@@ -61,6 +68,22 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace(
       'android:name=".SonoraMediaService"',
       'android:name=".SonoraMediaService"\n            android:stopWithTask="true"',
+    );
+  }
+
+  if (!manifest.includes('SonoraBluetoothReceiver')) {
+    manifest = manifest.replace(
+      '</application>',
+      `        <receiver
+            android:name=".SonoraBluetoothReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+    </application>`,
     );
   }
 
@@ -244,6 +267,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -300,11 +324,13 @@ public class SonoraMediaService extends Service {
     public static final String ACTION_NOTIF_PREV = "com.sonora.music.action.NOTIF_PREV";
     public static final String ACTION_NOTIF_PLAY_PAUSE = "com.sonora.music.action.NOTIF_PLAY_PAUSE";
     public static final String ACTION_NOTIF_NEXT = "com.sonora.music.action.NOTIF_NEXT";
+    public static final String ACTION_AUTO_PREPARE_LAST_TRACK = "com.sonora.music.action.AUTO_PREPARE_LAST_TRACK";
 
     public static final String EXTRA_URL = "url";
     public static final String EXTRA_UA = "userAgent";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_ARTIST = "artist";
+    public static final String EXTRA_ALBUM = "album";
     public static final String EXTRA_START_SEC = "startSec";
     public static final String EXTRA_VOLUME = "volume";
     public static final String EXTRA_MUTED = "muted";
@@ -313,8 +339,20 @@ public class SonoraMediaService extends Service {
     public static final String EXTRA_GENERATION = "generation";
     public static final String EXTRA_SEEK_SEC = "seekSec";
 
-    private static final String CHANNEL_ID = "sonora_playback_channel";
-    private static final int NOTIFICATION_ID = 7401;
+    static final String PREFS_LAST_TRACK = "sonora_last_track";
+    private static final String KEY_URL = "url";
+    private static final String KEY_UA = "userAgent";
+    private static final String KEY_TITLE = "title";
+    private static final String KEY_ARTIST = "artist";
+    private static final String KEY_ALBUM = "album";
+    private static final String KEY_TRACK_ID = "trackId";
+    private static final String KEY_DURATION_MS = "durationMs";
+    private static final String KEY_POSITION_MS = "positionMs";
+    private static final String KEY_IS_LIVE = "isLive";
+    private static final String KEY_UPDATED_AT = "updatedAt";
+
+    static final String CHANNEL_ID = "sonora_playback_channel";
+    static final int NOTIFICATION_ID = 7401;
 
     public interface MediaCallback {
         void onMediaEvent(String type, long gen, String extra);
@@ -344,6 +382,7 @@ public class SonoraMediaService extends Service {
 
     private String currentTitle = "Sonora";
     private String currentArtist = "";
+    private String currentAlbum = "";
     private volatile String currentUserAgent = "";
     private volatile String currentPlayUrl = "";
     private float currentVolume = 0.78f;
@@ -351,6 +390,7 @@ public class SonoraMediaService extends Service {
     private boolean currentIsLive = false;
     private boolean currentLoop = false;
     private boolean readyNotifiedForGen = false;
+    private boolean autoPreparedSilently = false;
 
     private static final Handler SERVICE_MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile String queuedNextUrl = "";
@@ -463,6 +503,88 @@ public class SonoraMediaService extends Service {
 
     public static SonoraMediaService getInstance() {
         return activeInstance;
+    }
+
+    public static void saveLastTrackPrefs(
+        Context ctx,
+        String url,
+        String ua,
+        String title,
+        String artist,
+        String album,
+        String trackId,
+        long durationMs,
+        long positionMs,
+        boolean isLive
+    ) {
+        if (ctx == null) return;
+        String cleanTitle = title != null ? title.trim() : "";
+        String cleanUrl = url != null ? url.trim() : "";
+        if (cleanTitle.isEmpty() && cleanUrl.isEmpty()) return;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = prefs.edit();
+            if (!cleanTitle.isEmpty()) ed.putString(KEY_TITLE, cleanTitle);
+            if (artist != null) ed.putString(KEY_ARTIST, artist.trim());
+            if (album != null) ed.putString(KEY_ALBUM, album.trim());
+            if (trackId != null && !trackId.trim().isEmpty()) ed.putString(KEY_TRACK_ID, trackId.trim());
+            if (!cleanUrl.isEmpty() && !cleanUrl.startsWith("data:audio/")) {
+                ed.putString(KEY_URL, cleanUrl);
+                ed.putString(KEY_UA, ua != null ? ua.trim() : "");
+            }
+            if (durationMs > 0) ed.putLong(KEY_DURATION_MS, durationMs);
+            ed.putLong(KEY_POSITION_MS, Math.max(0L, positionMs));
+            ed.putBoolean(KEY_IS_LIVE, isLive);
+            ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis());
+            ed.apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void updateLastTrackPositionPrefs(Context ctx, long positionMs, long durationMs) {
+        if (ctx == null) return;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            if (!prefs.contains(KEY_TITLE) && !prefs.contains(KEY_URL)) return;
+            SharedPreferences.Editor ed = prefs.edit();
+            ed.putLong(KEY_POSITION_MS, Math.max(0L, positionMs));
+            if (durationMs > 0) ed.putLong(KEY_DURATION_MS, durationMs);
+            ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis());
+            ed.apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static boolean hasSavedLastTrack(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            String t = prefs.getString(KEY_TITLE, "");
+            String u = prefs.getString(KEY_URL, "");
+            return (t != null && !t.trim().isEmpty()) || (u != null && !u.trim().isEmpty());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public static String getSavedLastTitle(Context ctx) {
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            String t = prefs.getString(KEY_TITLE, "Sonora");
+            return (t != null && !t.trim().isEmpty()) ? t.trim() : "Sonora";
+        } catch (Exception ignored) {
+            return "Sonora";
+        }
+    }
+
+    public static String getSavedLastArtist(Context ctx) {
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            String a = prefs.getString(KEY_ARTIST, "");
+            return a != null ? a.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 
     private static void notifyEvent(String type, long gen, String extra) {
@@ -704,6 +826,12 @@ public class SonoraMediaService extends Service {
                 String detailMsg = detailSb.toString();
                 lastErrorMessage = (detailMsg.isEmpty() ? msg : (msg + " (" + detailMsg + ")")) + hostNote;
                 Log.e("SonoraMedia", "onPlayerError gen=" + myGen + " code=" + lastErrorMessage, error);
+                if (autoPreparedSilently && !activePlaying) {
+                    autoPreparedSilently = false;
+                    updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
+                    refreshNotification(false);
+                    return;
+                }
                 notifyEvent("error", myGen, "exo_" + lastErrorMessage);
             }
         });
@@ -785,6 +913,10 @@ public class SonoraMediaService extends Service {
                 setVolumeInternal(vol, muted);
                 break;
             }
+            case ACTION_AUTO_PREPARE_LAST_TRACK: {
+                autoPrepareLastTrackInternal();
+                break;
+            }
             case ACTION_STOP_NATIVE: {
                 stopNativeAudioInternal();
                 break;
@@ -861,16 +993,68 @@ public class SonoraMediaService extends Service {
         currentLoop = loop;
         activeGeneration = gen;
         activePlaying = true;
+        autoPreparedSilently = false;
         nativePlayerActive = true;
         nativePrepared = false;
         readyNotifiedForGen = false;
         cachedDurationMs = 0L;
         cachedPositionMs = isLive ? 0L : Math.max(0L, Math.round(startSec * 1000.0));
 
+        if (!loop && url != null && !url.trim().startsWith("data:audio/")) {
+            saveLastTrackPrefs(this, url, ua, currentTitle, currentArtist, currentAlbum, "", cachedDurationMs, cachedPositionMs, isLive);
+        }
+
         acquireLocks();
         promoteForeground(true);
         updateMediaSessionState(PlaybackState.STATE_BUFFERING, cachedPositionMs);
         playMediaItemOnExo(url, ua, startSec, isLive, loop, gen);
+    }
+
+    public void autoPrepareLastTrackInternal() {
+        if (activePlaying) {
+            acquireLocks();
+            promoteForeground(true);
+            updateMediaSessionState(PlaybackState.STATE_PLAYING, getPositionMs());
+            return;
+        }
+        SharedPreferences prefs = getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+        String savedTitle = prefs.getString(KEY_TITLE, "");
+        String savedArtist = prefs.getString(KEY_ARTIST, "");
+        String savedAlbum = prefs.getString(KEY_ALBUM, "");
+        String savedUrl = prefs.getString(KEY_URL, "");
+        String savedUa = prefs.getString(KEY_UA, "");
+        long savedDurMs = prefs.getLong(KEY_DURATION_MS, 0L);
+        long savedPosMs = prefs.getLong(KEY_POSITION_MS, 0L);
+        boolean savedIsLive = prefs.getBoolean(KEY_IS_LIVE, false);
+
+        if ((savedTitle == null || savedTitle.trim().isEmpty()) && (savedUrl == null || savedUrl.trim().isEmpty())) {
+            promoteForeground(false);
+            return;
+        }
+
+        currentTitle = (savedTitle != null && !savedTitle.trim().isEmpty()) ? savedTitle.trim() : "Sonora";
+        currentArtist = savedArtist != null ? savedArtist.trim() : "";
+        currentAlbum = savedAlbum != null ? savedAlbum.trim() : "";
+        currentIsLive = savedIsLive;
+        currentLoop = false;
+        cachedDurationMs = Math.max(0L, savedDurMs);
+        cachedPositionMs = savedIsLive ? 0L : Math.max(0L, savedPosMs);
+        activePlaying = false;
+        autoPreparedSilently = true;
+
+        promoteForeground(false);
+        updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
+
+        if (savedUrl != null && savedUrl.trim().startsWith("http")) {
+            long gen = nextGeneration();
+            currentPlayUrl = savedUrl.trim();
+            currentUserAgent = savedUa != null ? savedUa.trim() : "";
+            nativePlayerActive = true;
+            nativePrepared = false;
+            readyNotifiedForGen = false;
+            double startSec = savedIsLive ? 0.0 : (cachedPositionMs / 1000.0);
+            playMediaItemOnExo(currentPlayUrl, currentUserAgent, startSec, savedIsLive, false, gen);
+        }
     }
 
     private void playMediaItemOnExo(
@@ -1204,6 +1388,7 @@ public class SonoraMediaService extends Service {
             } catch (Exception ignored) {
             }
         }
+        updateLastTrackPositionPrefs(this, cachedPositionMs, cachedDurationMs);
         updateMediaSessionState(PlaybackState.STATE_PAUSED, cachedPositionMs);
         refreshNotification(false);
         if (notifyJs) {
@@ -1213,6 +1398,7 @@ public class SonoraMediaService extends Service {
 
     public void resumeMediaPlayerInternal(boolean notifyJs) {
         activePlaying = true;
+        autoPreparedSilently = false;
         acquireLocks();
         promoteForeground(true);
         if (exoPlayer != null && nativePlayerActive) {
@@ -1224,6 +1410,35 @@ public class SonoraMediaService extends Service {
                 exoPlayer.setPlayWhenReady(true);
                 exoPlayer.play();
             } catch (Exception ignored) {
+            }
+        } else if (hasSavedLastTrack(this)) {
+            SharedPreferences prefs = getApplicationContext().getSharedPreferences(PREFS_LAST_TRACK, Context.MODE_PRIVATE);
+            String savedUrl = prefs.getString(KEY_URL, "");
+            if (savedUrl != null && savedUrl.trim().startsWith("http")) {
+                String savedUa = prefs.getString(KEY_UA, "");
+                String savedTitle = prefs.getString(KEY_TITLE, currentTitle);
+                String savedArtist = prefs.getString(KEY_ARTIST, currentArtist);
+                String savedAlbum = prefs.getString(KEY_ALBUM, currentAlbum);
+                boolean savedIsLive = prefs.getBoolean(KEY_IS_LIVE, false);
+                long savedPosMs = prefs.getLong(KEY_POSITION_MS, 0L);
+                currentAlbum = savedAlbum != null ? savedAlbum.trim() : "";
+                long gen = nextGeneration();
+                playUrlInternal(
+                    savedUrl.trim(),
+                    savedUa != null ? savedUa.trim() : "",
+                    savedTitle,
+                    savedArtist,
+                    savedIsLive ? 0.0 : (Math.max(0L, savedPosMs) / 1000.0),
+                    currentVolume,
+                    currentMuted,
+                    savedIsLive,
+                    false,
+                    gen
+                );
+                if (notifyJs) {
+                    notifyEvent("remote_play", activeGeneration, null);
+                }
+                return;
             }
         }
         updateMediaSessionState(PlaybackState.STATE_PLAYING, getPositionMs());
@@ -1367,6 +1582,9 @@ public class SonoraMediaService extends Service {
             MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist);
+            if (currentAlbum != null && !currentAlbum.isEmpty()) {
+                meta.putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum);
+            }
             if (cachedDurationMs > 0) {
                 meta.putLong(MediaMetadata.METADATA_KEY_DURATION, cachedDurationMs);
             }
@@ -1389,7 +1607,16 @@ public class SonoraMediaService extends Service {
     }
 
     private void shutdownAndStopSelf(boolean callStopSelf) {
+        if (exoPlayer != null && nativePrepared) {
+            try {
+                long p = exoPlayer.getCurrentPosition();
+                if (p >= 0) cachedPositionMs = p;
+            } catch (Exception ignored) {
+            }
+        }
+        updateLastTrackPositionPrefs(this, cachedPositionMs, cachedDurationMs);
         activePlaying = false;
+        autoPreparedSilently = false;
         nativePlayerActive = false;
         nativePrepared = false;
         clearNextTrackInternal();
@@ -1847,6 +2074,26 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
     }
 
     @PluginMethod
+    public void saveLastTrack(PluginCall call) {
+        Context ctx = resolveContext();
+        if (ctx != null) {
+            String url = call.getString("url", "");
+            String ua = call.getString("userAgent", "");
+            String title = call.getString("title", "");
+            String artist = call.getString("artist", "");
+            String album = call.getString("album", "");
+            String trackId = call.getString("trackId", "");
+            Double durBox = call.getDouble("durationSec", 0.0);
+            Double posBox = call.getDouble("positionSec", 0.0);
+            boolean isLive = Boolean.TRUE.equals(call.getBoolean("isLive", false));
+            long durMs = durBox != null && durBox > 0 ? Math.round(durBox * 1000.0) : 0L;
+            long posMs = posBox != null && posBox > 0 ? Math.round(posBox * 1000.0) : 0L;
+            SonoraMediaService.saveLastTrackPrefs(ctx, url, ua, title, artist, album, trackId, durMs, posMs, isLive);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void setPlaybackState(PluginCall call) {
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         String title = call.getString("title", "Sonora");
@@ -1962,6 +2209,26 @@ public class SonoraMediaPlugin extends Plugin implements SonoraMediaService.Medi
                 return buildStateObject().toString();
             } catch (Exception e) {
                 return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public void saveLastTrack(
+            String url,
+            String userAgent,
+            String title,
+            String artist,
+            String album,
+            String trackId,
+            double durationSec,
+            double positionSec,
+            boolean isLive
+        ) {
+            Context ctx = resolveContext();
+            if (ctx != null) {
+                long durMs = durationSec > 0 ? Math.round(durationSec * 1000.0) : 0L;
+                long posMs = positionSec > 0 ? Math.round(positionSec * 1000.0) : 0L;
+                SonoraMediaService.saveLastTrackPrefs(ctx, url, userAgent, title, artist, album, trackId, durMs, posMs, isLive);
             }
         }
 
@@ -2135,18 +2402,30 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void ensureNotificationPermission() {
+        java.util.List<String> needed = new java.util.ArrayList<>();
         if (
-            !notificationRequested
-                && Build.VERSION.SDK_INT >= 33
+            Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(
                     MainActivity.this,
                     Manifest.permission.POST_NOTIFICATIONS
                 ) != PackageManager.PERMISSION_GRANTED
         ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && ContextCompat.checkSelfPermission(
+                    MainActivity.this,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (!notificationRequested && !needed.isEmpty()) {
             notificationRequested = true;
             ActivityCompat.requestPermissions(
                 MainActivity.this,
-                new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                needed.toArray(new String[0]),
                 901
             );
         }
@@ -2154,6 +2433,163 @@ public class MainActivity extends BridgeActivity {
 }
 `;
   fs.writeFileSync(mainActivity, mainActivityCode, 'utf8');
-  console.log('Configured MainActivity.java, SonoraMediaPlugin.java, and SonoraMediaService.java (Media3 ExoPlayer)');
+
+  const bluetoothReceiverCode = `package ${pkgName};
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.bluetooth.BluetoothA2dp;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.util.Log;
+import android.view.KeyEvent;
+import androidx.core.content.ContextCompat;
+
+public class SonoraBluetoothReceiver extends BroadcastReceiver {
+    private static final String TAG = "SonoraBT";
+
+    private boolean isMediaAudioDevice(Context context, BluetoothDevice device) {
+        if (device == null) return true;
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED
+        ) {
+            return true;
+        }
+        try {
+            BluetoothClass btClass = device.getBluetoothClass();
+            if (btClass == null) return true;
+            int devClass = btClass.getDeviceClass();
+            int major = btClass.getMajorDeviceClass();
+            if (devClass == BluetoothClass.Device.AUDIO_VIDEO_CAR_AUDIO) {
+                return true;
+            }
+            if (
+                major == BluetoothClass.Device.Major.WEARABLE
+                    || major == BluetoothClass.Device.Major.COMPUTER
+                    || major == BluetoothClass.Device.Major.PHONE
+                    || major == BluetoothClass.Device.Major.PERIPHERAL
+                    || major == BluetoothClass.Device.Major.IMAGING
+                    || major == BluetoothClass.Device.Major.HEALTH
+                    || major == BluetoothClass.Device.Major.TOY
+            ) {
+                return false;
+            }
+            return major == BluetoothClass.Device.Major.AUDIO_VIDEO
+                || major == BluetoothClass.Device.Major.UNCATEGORIZED
+                || major == BluetoothClass.Device.Major.MISC;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void showReadyNotificationFallback(Context context) {
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (manager.getNotificationChannel(SonoraMediaService.CHANNEL_ID) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                        SonoraMediaService.CHANNEL_ID,
+                        "Reproduccion de Sonora",
+                        NotificationManager.IMPORTANCE_LOW
+                    );
+                    channel.setDescription("Mantiene la musica lista al conectar el coche");
+                    channel.setShowBadge(false);
+                    channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                    manager.createNotificationChannel(channel);
+                }
+            }
+            Intent launchIntent = new Intent(context, MainActivity.class);
+            launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent contentIntent = PendingIntent.getActivity(context, 201, launchIntent, piFlags);
+
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, SonoraMediaService.CHANNEL_ID)
+                : new Notification.Builder(context);
+            int smallIconRes = context.getResources().getIdentifier("ic_stat_sonora", "drawable", context.getPackageName());
+            if (smallIconRes == 0) {
+                smallIconRes = context.getApplicationInfo().icon;
+            }
+            String title = SonoraMediaService.getSavedLastTitle(context);
+            String artist = SonoraMediaService.getSavedLastArtist(context);
+            builder
+                .setContentTitle(title)
+                .setContentText(artist.isEmpty() ? "Listo para reproducir en el coche" : artist)
+                .setSmallIcon(smallIconRes)
+                .setContentIntent(contentIntent)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setVisibility(Notification.VISIBILITY_PUBLIC);
+            manager.notify(SonoraMediaService.NOTIFICATION_ID, builder.build());
+        } catch (Exception ex) {
+            Log.w(TAG, "showReadyNotificationFallback failed", ex);
+        }
+    }
+
+    private void startServiceActionSafe(Context context, String action) {
+        Intent serviceIntent = new Intent(context, SonoraMediaService.class);
+        serviceIntent.setAction(action);
+        try {
+            ContextCompat.startForegroundService(context, serviceIntent);
+        } catch (Exception ex) {
+            Log.w(TAG, "startForegroundService blocked from background, posting ready notification", ex);
+            showReadyNotificationFallback(context);
+        }
+    }
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        if (context == null || intent == null) return;
+        String action = intent.getAction();
+        if (action == null) return;
+
+        if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
+            int state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED);
+            if (state != BluetoothProfile.STATE_CONNECTED) return;
+
+            BluetoothDevice device = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ? intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class)
+                : intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+            if (!isMediaAudioDevice(context, device)) return;
+            if (!SonoraMediaService.hasSavedLastTrack(context)) return;
+
+            startServiceActionSafe(context, SonoraMediaService.ACTION_AUTO_PREPARE_LAST_TRACK);
+            return;
+        }
+
+        if (Intent.ACTION_MEDIA_BUTTON.equals(action)) {
+            KeyEvent ev = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ? intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent.class)
+                : intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+            if (ev == null || ev.getAction() != KeyEvent.ACTION_DOWN) return;
+            int code = ev.getKeyCode();
+            if (
+                (code == KeyEvent.KEYCODE_MEDIA_PLAY || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    && SonoraMediaService.hasSavedLastTrack(context)
+                    && !SonoraMediaService.isPlaying()
+            ) {
+                startServiceActionSafe(context, SonoraMediaService.ACTION_RESUME);
+            }
+        }
+    }
+}
+`;
+  fs.writeFileSync(path.join(activityDir, 'SonoraBluetoothReceiver.java'), bluetoothReceiverCode, 'utf8');
+  console.log('Configured MainActivity.java, SonoraMediaPlugin.java, SonoraMediaService.java (Media3 ExoPlayer), and SonoraBluetoothReceiver.java (Bluetooth A2DP auto-prepare)');
 }
 
