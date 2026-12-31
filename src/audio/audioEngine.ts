@@ -2373,6 +2373,8 @@ class SonoraAudioEngine {
             track.title,
             track.artist,
             expectedDur,
+            false,
+            track.album,
           );
           if (allCands.length > 0) {
             queueFull(allCands, ids);
@@ -2514,17 +2516,31 @@ class SonoraAudioEngine {
             if (this.isAndroidNative()) {
               const existing = this.prefetchedNativeCandidates.get(key);
               if (!existing || existing.candidates.length === 0) {
-                const cands = await fetchAltTrackDirectAudioCandidates(
-                  job.track.title,
-                  job.track.artist,
-                  expectedDur,
-                  false,
-                  job.track.album,
-                ).catch(() => [] as NativeAudioCandidate[]);
-                if (cands.length > 0) {
+                const ytDirectAllowed = this.ytDirectBlockedUntilMs <= Date.now();
+                const [altCands, ytCands] = await Promise.all([
+                  fetchAltTrackDirectAudioCandidates(
+                    job.track.title,
+                    job.track.artist,
+                    expectedDur,
+                    false,
+                    job.track.album,
+                  ).catch(() => [] as NativeAudioCandidate[]),
+                  ytDirectAllowed && ids.length > 0
+                    ? fetchFullTrackDirectAudioCandidates(
+                        ids,
+                        job.track.title,
+                        job.track.artist,
+                        expectedDur,
+                        false,
+                        job.track.album,
+                      ).catch(() => [] as NativeAudioCandidate[])
+                    : Promise.resolve([] as NativeAudioCandidate[]),
+                ]);
+                const merged = [...ytCands, ...altCands];
+                if (merged.length > 0) {
                   this.prefetchedNativeCandidates.set(key, {
                     ts: Date.now(),
-                    candidates: cands,
+                    candidates: merged,
                     videoIds: ids,
                   });
                 }
@@ -2540,7 +2556,7 @@ class SonoraAudioEngine {
           window.setTimeout(() => {
             this.prewarmActiveWorkers = Math.max(0, this.prewarmActiveWorkers - 1);
             this.pumpPrewarmQueue();
-          }, 220);
+          }, 120);
         }
       })();
     }
@@ -2992,7 +3008,7 @@ class SonoraAudioEngine {
               resolvedVideoIds = ids;
               return ids;
             }),
-            new Promise<string[]>((resolve) => window.setTimeout(() => resolve([]), 3800)),
+            new Promise<string[]>((resolve) => window.setTimeout(() => resolve([]), 2600)),
           ]);
           if (this.playGeneration !== gen || !this.isPlaying) return;
           const verifiedFastAlt = earlyAlt.filter((c) => Boolean(c.isVerifiedOfficial));
@@ -3036,7 +3052,7 @@ class SonoraAudioEngine {
         if (winner === 'alt') {
           const verifiedAltCheck = earlyAlt.filter((c) => Boolean(c.isVerifiedOfficial));
           if (verifiedAltCheck.length === 0 && !ytSettled && !ytDirectBlocked) {
-            const waitOfficialMs = Math.min(1600, Math.max(250, TOTAL_SEARCH_BUDGET_MS - (Date.now() - searchStartMs)));
+            const waitOfficialMs = Math.min(550, Math.max(200, TOTAL_SEARCH_BUDGET_MS - (Date.now() - searchStartMs)));
             const ytWinner = await waitForFirstCandidates(waitOfficialMs, false, true);
             if (this.playGeneration !== gen || !this.isPlaying) return;
             if (ytWinner === 'yt') {
@@ -3195,7 +3211,7 @@ class SonoraAudioEngine {
         const fastWinner = await Promise.race([
           serverDirectPromise.then((st) => (st?.hasFull && st.isDirect ? { kind: 'server' as const, st } : null)),
           videoIdsPromise.then((ids) => (ids.length > 0 ? { kind: 'yt' as const, ids } : null)),
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 700)),
         ]);
         if (this.playGeneration !== gen || !this.isPlaying) return;
         if (fastWinner?.kind === 'server' && fastWinner.st) {
@@ -3254,7 +3270,17 @@ class SonoraAudioEngine {
           }
         }
 
-        // Foreground web playback: start full server stream immediately if already resolved, else YouTube
+        // Foreground web playback: start YouTube immediately when ready so we don't stall on a
+        // sequential server round-trip; resolve server stream in parallel as warm/background fallback.
+        if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
+          if (hasBackendServer()) {
+            void this.resolveServerStreamCached(track, videoIds).catch(() => null);
+          }
+          if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
+            return;
+          }
+        }
+
         if (hasBackendServer()) {
           const resolvedStatus = await this.resolveServerStreamCached(track, videoIds);
           if (this.playGeneration !== gen || !this.isPlaying) return;
@@ -3273,12 +3299,6 @@ class SonoraAudioEngine {
             if (this.playGeneration !== gen || !this.isPlaying) return;
             this.serverStreamFailedGen = gen;
             if (!isMobileAudioFirst) this.holdHtmlAudioSession();
-          }
-
-          if (!isNativeApp() && !document.hidden && videoIds.length > 0 && prewarmedPlayer) {
-            if (this.startYouTubePlayback(videoIds, prewarmedPlayer, startSec, gen)) {
-              return;
-            }
           }
 
           if (this.serverStreamFailedGen !== gen && resolvedStatus.hasFull) {
