@@ -111,7 +111,31 @@ export function PlayerBar({
   }, [deviceMenuOpen]);
 
   return (
-    <footer className="h-[80px] bg-black px-3 md:px-4 flex items-center justify-between gap-2 md:gap-4 shrink-0 z-30">
+    <footer className="relative h-[80px] bg-black px-3 md:px-4 flex items-center justify-between gap-2 md:gap-4 shrink-0 z-30">
+      {/* Mobile always-visible top-edge progress bar */}
+      {currentTrack && (
+        <div className="sm:hidden absolute inset-x-0 top-0 z-40">
+          {currentTrack.isLive ? (
+            <div className="w-full h-[3px] bg-[#1db954]/85 animate-pulse" />
+          ) : (
+            <div className="relative w-full h-[3px] bg-white/15">
+              <div
+                className="h-full bg-[#1db954] transition-[width] duration-150 ease-linear"
+                style={{ width: `${progressPct}%` }}
+              />
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, durationSec)}
+                value={Math.min(positionSec, durationSec)}
+                onChange={(e) => onSeek(Number(e.target.value))}
+                aria-label="Progreso de reproducción"
+                className="absolute inset-x-0 -top-2.5 h-6 w-full opacity-0 cursor-pointer"
+              />
+            </div>
+          )}
+        </div>
+      )}
       {/* Left: Track Info */}
       <div className="flex items-center gap-2.5 md:gap-3 flex-1 min-w-0 sm:flex-none sm:w-[220px] md:w-[250px] lg:w-[300px]">
         {currentTrack ? (
@@ -254,42 +278,57 @@ export function PlayerBar({
         </div>
 
         {currentTrack?.isLive ? (
-          <div className="hidden sm:flex w-full items-center gap-2.5 justify-center">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[#1db954]">
-              <span className="w-2 h-2 rounded-full bg-[#1db954] animate-pulse" />
-              EN DIRECTO
-            </span>
-            <div className="flex-1 max-w-[360px] h-1 bg-[#1db954]/70 rounded-full" />
-            <span className="text-[11px] text-zinc-400 truncate max-w-[140px]">
-              {currentTrack.genre}
-            </span>
-          </div>
+          <>
+            <div className="flex sm:hidden items-center gap-1 text-[10px] font-bold tracking-wide text-[#1db954] leading-none">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#1db954] animate-pulse" />
+              <span>EN DIRECTO</span>
+            </div>
+            <div className="hidden sm:flex w-full items-center gap-2.5 justify-center">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[#1db954]">
+                <span className="w-2 h-2 rounded-full bg-[#1db954] animate-pulse" />
+                EN DIRECTO
+              </span>
+              <div className="flex-1 max-w-[360px] h-1 bg-[#1db954]/70 rounded-full" />
+              <span className="text-[11px] text-zinc-400 truncate max-w-[140px]">
+                {currentTrack.genre}
+              </span>
+            </div>
+          </>
         ) : (
-          <div className="hidden sm:flex w-full items-center gap-2">
-            <span className="text-[11px] font-mono-tabular text-zinc-400 w-9 text-right">
-              {formatSeconds(positionSec)}
-            </span>
-            <div className="relative flex-1 h-4 flex items-center group">
-              <div className="w-full h-1 bg-zinc-700 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-white group-hover:bg-[#1db954] transition-colors"
-                  style={{ width: `${progressPct}%` }}
+          <>
+            {currentTrack && (
+              <div className="flex sm:hidden items-center gap-1 text-[10px] font-mono-tabular text-zinc-400 leading-none">
+                <span>{formatSeconds(positionSec)}</span>
+                <span>/</span>
+                <span>{formatSeconds(durationSec)}</span>
+              </div>
+            )}
+            <div className="hidden sm:flex w-full items-center gap-2">
+              <span className="text-[11px] font-mono-tabular text-zinc-400 w-9 text-right">
+                {formatSeconds(positionSec)}
+              </span>
+              <div className="relative flex-1 h-4 flex items-center group">
+                <div className="w-full h-1 bg-zinc-700 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#1db954] sm:bg-white sm:group-hover:bg-[#1db954] transition-colors"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, durationSec)}
+                  value={Math.min(positionSec, durationSec)}
+                  onChange={(e) => onSeek(Number(e.target.value))}
+                  aria-label="Progreso de reproducción"
+                  className="sonora-range absolute inset-0 w-full opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
                 />
               </div>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, durationSec)}
-                value={Math.min(positionSec, durationSec)}
-                onChange={(e) => onSeek(Number(e.target.value))}
-                aria-label="Progreso de reproducción"
-                className="sonora-range absolute inset-0 w-full opacity-0 group-hover:opacity-100"
-              />
+              <span className="text-[11px] font-mono-tabular text-zinc-400 w-9">
+                {formatSeconds(durationSec)}
+              </span>
             </div>
-            <span className="text-[11px] font-mono-tabular text-zinc-400 w-9">
-              {formatSeconds(durationSec)}
-            </span>
-          </div>
+          </>
         )}
       </div>
 

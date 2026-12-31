@@ -119,12 +119,13 @@ export function FullscreenPlayer({
       <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/75 to-black/95 pointer-events-none" />
 
       {/* Top row */}
-      <div className="relative z-10 flex items-center justify-between gap-3">
-        <div className="min-w-0">
+      <div className="relative z-10 grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+        <div />
+        <div className="min-w-0 text-center max-w-[60vw] sm:max-w-md">
           <p className="text-xs font-medium text-zinc-400">Reproduciendo de</p>
           <p className="text-sm font-semibold text-white truncate">{track.album}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={() => setMobileShowLyrics((v) => !v)}
@@ -150,11 +151,11 @@ export function FullscreenPlayer({
       </div>
 
       {/* Center: Cover + Lyrics */}
-      <div className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-2 items-center gap-8 max-w-6xl w-full mx-auto py-6 min-h-0">
+      <div className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-2 items-center justify-items-center gap-8 max-w-6xl w-full mx-auto py-6 min-h-0">
         <div
           className={`${
             mobileShowLyrics ? 'hidden lg:flex' : 'flex'
-          } flex-col items-center lg:items-start gap-6`}
+          } flex-col items-center text-center gap-5 w-full`}
         >
           <CoverImage
             src={track.coverUrl}
@@ -162,19 +163,19 @@ export function FullscreenPlayer({
             sizeClass="w-64 h-64 sm:w-80 sm:h-80 md:w-96 md:h-96"
             className="rounded-xl shadow-2xl"
           />
-          <div className="flex items-center justify-between w-full max-w-sm gap-4">
-            <div className="min-w-0">
+          <div className="flex flex-col items-center text-center w-full max-w-md gap-3">
+            <div className="min-w-0 w-full">
               <h1 className="text-2xl md:text-3xl font-bold text-white truncate">{track.title}</h1>
               <p className="text-base text-zinc-300 truncate">{track.artist}</p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center justify-center gap-3 shrink-0">
               {onDownloadTrack && track.source !== 'radio' && track.source !== 'podcast' && (
                 <button
                   type="button"
                   onClick={() => onDownloadTrack(track)}
                   title="Descargar audio completo"
                   aria-label="Descargar audio completo"
-                  className="w-8 h-8 rounded-full border border-zinc-400 text-zinc-300 hover:border-white hover:text-white flex items-center justify-center transition-colors"
+                  className="w-9 h-9 rounded-full border border-zinc-400 text-zinc-300 hover:border-white hover:text-white flex items-center justify-center transition-colors"
                 >
                   <Download className="w-4 h-4" />
                 </button>
@@ -182,7 +183,8 @@ export function FullscreenPlayer({
               <button
                 type="button"
                 onClick={onToggleFavorite}
-                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                aria-label={isFavorite ? 'Quitar de favoritos' : 'Añadir a favoritos'}
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
                   isFavorite
                     ? 'bg-[#1db954] text-black'
                     : 'border border-zinc-400 text-zinc-300 hover:border-white hover:text-white'
@@ -198,10 +200,10 @@ export function FullscreenPlayer({
           ref={lyricsScrollRef}
           className={`${
             mobileShowLyrics ? 'flex' : 'hidden lg:flex'
-          } flex-col justify-start max-h-full lg:max-h-[60vh] overflow-y-auto space-y-3 pr-3 min-h-0`}
+          } flex-col items-center text-center justify-start w-full max-w-xl max-h-full lg:max-h-[60vh] overflow-y-auto space-y-3 px-2 min-h-0`}
         >
           {track.source === 'radio' || track.source === 'podcast' ? (
-            <div className="space-y-3 my-auto">
+            <div className="space-y-3 my-auto text-center">
               <p className="text-xs font-bold uppercase tracking-wider text-[#1db954]">
                 {track.source === 'radio' ? 'Emisora en directo' : 'Episodio de podcast'}
               </p>
@@ -211,7 +213,7 @@ export function FullscreenPlayer({
             </div>
           ) : syncedLines.length > 0 ? (
             <>
-              <div className="flex items-center justify-between gap-2 pb-1">
+              <div className="flex flex-wrap items-center justify-center gap-3 pb-1 w-full">
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1db954]">
                   <span
                     className={`w-2 h-2 rounded-full bg-[#1db954] ${
@@ -253,14 +255,14 @@ export function FullscreenPlayer({
                     ref={active ? activeLyricRef : undefined}
                     type="button"
                     onClick={() => onSeek(Math.max(0, line.timeSec - lyricsOffsetSec))}
-                    className={`text-left text-xl md:text-2xl leading-snug transition-all duration-300 ease-out rounded-r-lg ${
+                    className={`w-full text-center text-xl md:text-2xl leading-snug transition-all duration-300 ease-out rounded-xl ${
                       active
-                        ? 'text-white font-extrabold bg-[#1db954]/15 border-l-4 border-[#1db954] pl-3.5 pr-3 py-1.5 shadow-[0_0_28px_rgba(29,185,84,0.28)] drop-shadow-[0_0_10px_rgba(255,255,255,0.5)]'
+                        ? 'text-white font-extrabold bg-[#1db954]/15 border border-[#1db954]/35 px-4 py-2 shadow-[0_0_28px_rgba(29,185,84,0.28)] drop-shadow-[0_0_10px_rgba(255,255,255,0.5)]'
                         : isPast
-                          ? 'text-white/30 font-semibold pl-4 pr-3 py-0.5 hover:text-white/70'
+                          ? 'text-white/30 font-semibold px-4 py-0.5 hover:text-white/70'
                           : isNext
-                            ? 'text-white/60 font-bold pl-4 pr-3 py-0.5 hover:text-white/85'
-                            : 'text-white/35 font-semibold pl-4 pr-3 py-0.5 hover:text-white/70'
+                            ? 'text-white/60 font-bold px-4 py-0.5 hover:text-white/85'
+                            : 'text-white/35 font-semibold px-4 py-0.5 hover:text-white/70'
                     }`}
                   >
                     {line.text}
@@ -269,7 +271,7 @@ export function FullscreenPlayer({
               })}
             </>
           ) : plainLines.length > 0 ? (
-            <div className="space-y-3">
+            <div className="space-y-3 text-center w-full">
               {plainLines.map((line, i) => (
                 <p
                   key={i}
@@ -280,11 +282,11 @@ export function FullscreenPlayer({
               ))}
             </div>
           ) : lyricsData?.loading ? (
-            <p className="text-xl font-semibold text-white/50 my-auto">
+            <p className="text-xl font-semibold text-white/50 my-auto text-center">
               Buscando letra de la canción...
             </p>
           ) : (
-            <p className="text-xl font-semibold text-white/40 my-auto">
+            <p className="text-xl font-semibold text-white/40 my-auto text-center">
               Letra no disponible para esta pista
             </p>
           )}
@@ -317,7 +319,8 @@ export function FullscreenPlayer({
                 max={Math.max(1, durationSec)}
                 value={Math.min(positionSec, durationSec)}
                 onChange={(e) => onSeek(Number(e.target.value))}
-                className="sonora-range absolute inset-0 w-full opacity-0 group-hover:opacity-100"
+                aria-label="Progreso de reproducción"
+                className="sonora-range absolute inset-0 w-full opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
               />
             </div>
             <span className="text-xs font-mono-tabular text-zinc-400 w-10">
@@ -326,9 +329,9 @@ export function FullscreenPlayer({
           </div>
         )}
 
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-center sm:justify-between">
           <div className="w-28 hidden sm:block" />
-          <div className="flex items-center gap-6">
+          <div className="flex items-center justify-center gap-6">
             <button
               type="button"
               onClick={onToggleShuffle}
